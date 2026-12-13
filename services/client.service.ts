@@ -122,8 +122,8 @@ export class ClientService {
     };
   }
 
-  static async createClient(data: ClientInput) {
-    return db.client.create({
+  static async createClient(data: ClientInput, transaction: Pick<typeof db, "client"> = db) {
+    return transaction.client.create({
       data: {
         companyName: data.companyName,
         contactName: data.contactName || null,

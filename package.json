@@ -37,6 +37,7 @@
     "jose": "^6.2.12",
     "lucide-react": "^0.475.0",
     "next": "^15.2.0",
+    "nodemailer": "^10.6.7",
     "pdf-lib": "^1.17.1",
     "pdf-parse": "^2.4.5",
     "react": "^19.0.0",
@@ -52,6 +53,7 @@
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^22.13.4",
+    "@types/nodemailer": "^8.0.2",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
     "@types/word-extractor": "^1.0.6",

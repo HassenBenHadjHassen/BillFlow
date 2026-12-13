@@ -108,7 +108,7 @@ const invoiceDate = z.string().refine((value) => {
   return z.string().datetime({ offset: true }).safeParse(value).success;
 }, "Enter a valid invoice date");
 
-export const InvoiceSchema = z.object({
+export const InvoiceFields = z.object({
   clientId: z.string().min(1, "Client is required"),
   contractId: z.string().optional().nullable(),
   invoiceNumber: z.string().trim().min(1, "Invoice number is required").max(100).optional(),
@@ -121,7 +121,9 @@ export const InvoiceSchema = z.object({
   showUnitPrice: z.boolean().optional(),
   vatNotice: z.enum(["exemption", "cibsExemption", "reverseCharge"]).optional(),
   items: z.array(InvoiceItemSchema).min(1, "Add at least one line item").max(100),
-}).refine(({ issueDate, dueDate }) => new Date(dueDate) >= new Date(issueDate), {
+});
+
+export const InvoiceSchema = InvoiceFields.refine(({ issueDate, dueDate }) => new Date(dueDate) >= new Date(issueDate), {
   message: "Due date must be on or after the issue date",
   path: ["dueDate"],
 }).refine(({ billingPeriodStart, billingPeriodEnd }) => (

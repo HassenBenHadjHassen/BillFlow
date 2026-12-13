@@ -1,7 +1,7 @@
 import OAuth2Server from "@node-oauth/oauth2-server";
 import { getSession } from "@/lib/auth";
 import {
-  getMcpHttpConfig, MCP_AUTHORIZE_PATH, MCP_CLIENT_ID, MCP_SCOPE, NO_STORE, readMcpForm, unavailableMcp, type McpHttpConfig,
+  getMcpHttpConfig, MCP_AUTHORIZE_PATH, MCP_CLIENT_ID, MCP_WRITE_SCOPE, NO_STORE, readMcpForm, unavailableMcp, validMcpScopes, type McpHttpConfig,
 } from "@/lib/mcp/http-config";
 import { createMcpOAuth, findMcpOwner, oauthRequest } from "@/lib/mcp/oauth";
 
@@ -9,11 +9,12 @@ export const runtime = "nodejs";
 
 function authorizationQuery(query: URLSearchParams, config: McpHttpConfig) {
   const keys = [...query.keys()];
+  const scope = query.get("scope");
   return query.toString().length <= 4096 && keys.length === new Set(keys).size &&
     query.get("client_id") === MCP_CLIENT_ID && query.get("redirect_uri") === config.redirectUri &&
     query.get("resource") === config.resource && query.get("response_type") === "code" && Boolean(query.get("state")) &&
     query.get("code_challenge_method") === "S256" && /^[A-Za-z0-9_-]{43}$/.test(query.get("code_challenge") ?? "") &&
-    (!query.has("scope") || query.get("scope") === MCP_SCOPE);
+    (scope === null || validMcpScopes(scope.split(" ")));
 }
 
 function failure(message: string, status = 400) {
@@ -23,15 +24,17 @@ function failure(message: string, status = 400) {
 function consentPage(query: URLSearchParams, callbackOrigin: string) {
   // URLSearchParams encodes quotes and tags. Escape its parameter separators for HTML.
   const value = query.toString().replaceAll("&", "&amp;");
+  const canWrite = query.get("scope")?.split(" ").includes(MCP_WRITE_SCOPE);
   return new Response(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Connect ChatGPT to BillFlow</title>
 <style>body{font:1rem/1.55 system-ui,sans-serif;background:#f3f5f7;color:#172033;padding:2rem}main{max-width:31rem;margin:10vh auto;background:white;border:1px solid #dfe4eb;border-radius:1rem;padding:2rem}h1{font-size:1.55rem;line-height:1.25}form{display:flex;flex-wrap:wrap;gap:.75rem;margin-top:1.75rem}button{font:inherit;padding:.6rem 1rem;border-radius:.5rem;border:1px solid #445269;background:white;color:#172033;cursor:pointer}button[value=approve]{background:#172033;color:white}</style>
 </head><body><main><h1>Connect ChatGPT to BillFlow</h1>
 <p>Allow ChatGPT to read your contracts, invoices, payment totals, and tax documents. ChatGPT will receive the records and document text it requests.</p>
+${canWrite ? "<p>This connection can also create draft invoices and quotes, edit draft invoices, register clients and payments, store uploaded documents, and email invoices to clients.</p>" : ""}
 <form method="post" action="${MCP_AUTHORIZE_PATH}">
 <input type="hidden" name="query" value="${value}">
-<button name="decision" value="approve">Allow read access</button><button name="decision" value="deny">Cancel</button>
+<button name="decision" value="approve">${canWrite ? "Allow read and write access" : "Allow read access"}</button><button name="decision" value="deny">Cancel</button>
 </form></main></body></html>`, {
     headers: {
       ...NO_STORE,

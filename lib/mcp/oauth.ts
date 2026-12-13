@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import OAuth2Server from "@node-oauth/oauth2-server";
 import db from "@/lib/db";
-import { MCP_CLIENT_ID, MCP_SCOPE, type McpHttpConfig } from "./http-config";
+import { MCP_CLIENT_ID, MCP_SCOPE, validMcpScopes, type McpHttpConfig } from "./http-config";
 
 const VERIFICATION_PREFIX = "billflow:mcp:";
 const GRANTS = ["authorization_code", "refresh_token"];
@@ -27,7 +27,8 @@ export function createMcpOAuth(config: McpHttpConfig, endpoint: "authorize" | "t
       return client;
     },
     async validateScope(_user, _client, scope) {
-      return !scope?.length || (scope.length === 1 && scope[0] === MCP_SCOPE) ? [MCP_SCOPE] : false;
+      if (!scope?.length) return [MCP_SCOPE];
+      return validMcpScopes(scope) ? scope : false;
     },
     async verifyScope(token, scopes) {
       return scopes.every((scope) => token.scope?.includes(scope));

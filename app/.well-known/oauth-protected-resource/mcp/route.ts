@@ -1,4 +1,4 @@
-import { getMcpHttpConfig, MCP_SCOPE, NO_STORE, unavailableMcp } from "@/lib/mcp/http-config";
+import { getMcpHttpConfig, MCP_SCOPES, NO_STORE, unavailableMcp } from "@/lib/mcp/http-config";
 
 export const dynamic = "force-dynamic";
 
@@ -8,7 +8,7 @@ export function GET() {
     resource: config.resource,
     resource_name: "BillFlow",
     authorization_servers: [config.origin],
-    scopes_supported: [MCP_SCOPE],
+    scopes_supported: MCP_SCOPES,
     bearer_methods_supported: ["header"],
   }, { headers: NO_STORE }) : unavailableMcp();
 }

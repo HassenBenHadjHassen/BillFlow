@@ -124,11 +124,11 @@ npm test
 
 ## Read BillFlow in ChatGPT
 
-The BillFlow MCP server provides read-only access to contract terms, invoice line items and balances, and files in the vault categorized as **Contract**, **Signed Contract**, **Invoice**, or **Tax Document**. It provides source links back to BillFlow. PDF, Word, text, and CSV files are read locally. Scanned PDFs and PNG, JPEG, or WebP images use on-device OCR with English and French language data. OCR output can contain recognition errors. For longer documents, a fetch result includes a continuation ID for ChatGPT to retrieve the remaining text.
+The BillFlow MCP server can read client records, contracts, invoices, quotes, and selected vault files. It provides source links back to BillFlow. PDF, Word, text, and CSV files are read locally. Scanned PDFs and PNG, JPEG, or WebP images use on-device OCR with English and French language data. OCR output can contain recognition errors. For longer documents, a fetch result includes a continuation ID for ChatGPT to retrieve the remaining text.
 
 ### Connect directly to a VPS
 
-1. Deploy the updated BillFlow project to its existing HTTPS site. Install dependencies from `package-lock.json`, run `npm run db:generate` and `npm run build`, then restart the BillFlow process. Use Node.js 22.13 or newer. The OAuth flow uses the existing SQLite schema.
+1. Deploy the updated BillFlow project to its existing HTTPS site. Install dependencies from `package-lock.json`, run `npm run db:push` for the additive `McpOperation` table, run `npm run build`, then restart the BillFlow process. Use Node.js 22.13 or newer. Keep the existing `DATABASE_URL` so Prisma upgrades the current SQLite database.
 2. Set `BILLFLOW_MCP_BASE_URL` to the HTTPS origin, such as `https://billing.example.com`, and `BILLFLOW_MCP_OWNER_EMAIL` to the existing BillFlow sign-in email that can approve ChatGPT. Set `BILLFLOW_MCP_CLIENT_SECRET` to the output of the following command and keep that value private. Use a unique `BETTER_AUTH_SECRET` for BillFlow sessions. The `/mcp` route is disabled until those settings are valid.
 
    ```sh
@@ -140,6 +140,12 @@ The BillFlow MCP server provides read-only access to contract terms, invoice lin
 5. Connect, sign in to BillFlow as the configured owner, and approve **Allow read access**. Try asking ChatGPT to find a tax document and show the title and tax period with a source link. ChatGPT receives the records and text it requests. Keep the plugin private to the BillFlow owner.
 
 Remove `BILLFLOW_MCP_CLIENT_SECRET` and restart BillFlow to disable the HTTPS endpoint. Replace that secret and reconnect ChatGPT to invalidate existing OAuth credentials and issue new ones.
+
+With `billflow.read`, ChatGPT can use `list_clients` and `get_financial_summary` alongside search, document retrieval, and collections. The financial summary reports the period’s invoiced and collected amounts and the ending balances by currency, with dates in UTC. It excludes archived, cancelled, and draft invoices.
+
+The HTTPS connection can request `billflow.write` in addition to `billflow.read`. Refresh the connector’s tools in ChatGPT after deployment and grant the write permission when prompted. `create_invoice` saves a draft with its PDF. `update_invoice` edits a draft and replaces its PDF. `create_quote` stores a quotation PDF in the client’s vault. `create_client`, `record_payment`, and `upload_document` create BillFlow records. For `upload_document`, attach the file in ChatGPT. BillFlow uses the OpenAI attachment link and applies its existing 25 MB file limit and format validation. Use the same request ID when retrying a write.
+
+Set `BILLFLOW_SMTP_HOST`, `BILLFLOW_SMTP_PORT`, and `BILLFLOW_SMTP_FROM` for `send_invoice`. Add `BILLFLOW_SMTP_USER` and `BILLFLOW_SMTP_PASSWORD` when the SMTP server requires credentials. Port 465 uses direct TLS. Other ports require STARTTLS. The tool attaches the invoice PDF, emails the confirmed billing address from the client record, and marks a draft as sent after SMTP acceptance. It creates one delivery record per invoice to prevent duplicate sends. Check the SMTP logs if delivery is uncertain.
 
 ### Connect through Secure MCP Tunnel
 

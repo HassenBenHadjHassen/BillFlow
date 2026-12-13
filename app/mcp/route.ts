@@ -27,8 +27,9 @@ async function handleMcp(request: Request) {
   if (!authorization) return challenge(config);
   if (!/^Bearer [A-Za-z0-9_-]{32,128}$/i.test(authorization)) return challenge(config, true);
 
+  let token: OAuth2Server.Token;
   try {
-    await createMcpOAuth(config, "resource").authenticate(oauthRequest(request), new OAuth2Server.Response(), { scope: [MCP_SCOPE] });
+    token = await createMcpOAuth(config, "resource").authenticate(oauthRequest(request), new OAuth2Server.Response(), { scope: [MCP_SCOPE] });
   } catch (error) {
     if (error instanceof OAuth2Server.OAuthError && error.code < 500) return challenge(config, true);
     return new Response("BillFlow MCP is temporarily unavailable.", { status: 503, headers: NO_STORE });
@@ -38,7 +39,9 @@ async function handleMcp(request: Request) {
   const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true, maxRequestBodySize: 64 * 1024 });
   try {
     await server.connect(transport);
-    const response = await transport.handleRequest(request);
+    const response = await transport.handleRequest(request, { authInfo: {
+      token: token.accessToken, clientId: token.client.id, scopes: token.scope ?? [], resource: new URL(config.resource),
+    } });
     const headers = new Headers(response.headers);
     headers.set("Cache-Control", NO_STORE["Cache-Control"]);
     return new Response(response.body, { status: response.status, headers });

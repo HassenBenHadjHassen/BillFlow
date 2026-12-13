@@ -1,16 +1,17 @@
 import db from "@/lib/db";
 import { PaymentInput } from "@/schemas";
 import { calculateInvoicePaymentStatus, roundMoney } from "@/lib/financial";
+import type { Prisma } from "@prisma/client";
 
 export class PaymentService {
   /**
    * Records a payment against an invoice and updates invoice status accordingly
    */
-  static async recordPayment(data: PaymentInput) {
+  static async recordPayment(data: PaymentInput, transaction?: Prisma.TransactionClient) {
     const paymentAmount = roundMoney(data.amount);
     const paymentDate = new Date(data.paymentDate);
 
-    return db.$transaction(async (tx) => {
+    const record = async (tx: Prisma.TransactionClient) => {
       const invoice = await tx.invoice.findUnique({
         where: { id: data.invoiceId },
         include: { payments: true },
@@ -52,7 +53,8 @@ export class PaymentService {
       });
 
       return payment;
-    });
+    };
+    return transaction ? record(transaction) : db.$transaction(record);
   }
 
   static async deletePayment(paymentId: string) {

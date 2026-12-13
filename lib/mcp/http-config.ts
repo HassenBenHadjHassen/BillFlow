@@ -1,4 +1,10 @@
 export const MCP_SCOPE = "billflow.read";
+export const MCP_WRITE_SCOPE = "billflow.write";
+export const MCP_SCOPES = [MCP_SCOPE, MCP_WRITE_SCOPE];
+
+export function validMcpScopes(scopes: string[]) {
+  return scopes.includes(MCP_SCOPE) && scopes.every((scope) => MCP_SCOPES.includes(scope)) && new Set(scopes).size === scopes.length;
+}
 export const MCP_CLIENT_ID = "billflow-chatgpt";
 export const MCP_AUTHORIZE_PATH = "/mcp/oauth/authorize";
 export const MCP_TOKEN_PATH = "/mcp/oauth/token";

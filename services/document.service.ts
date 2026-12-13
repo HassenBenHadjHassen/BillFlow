@@ -69,7 +69,8 @@ export class DocumentService {
       contractId?: string | null;
       invoiceId?: string | null;
       paymentId?: string | null;
-    }
+    },
+    transaction?: { tx: Pick<typeof db, "document">; trackFile: (storagePath: string) => void }
   ) {
     let folder = "general";
     if (associations.contractId) folder = `contracts/${associations.contractId}`;
@@ -83,20 +84,27 @@ export class DocumentService {
       folder
     );
 
-    return db.document.create({
-      data: {
-        name: fileName,
-        type: type || "Other",
-        fileUrl: storedFile.fileUrl,
-        storagePath: storedFile.storagePath,
-        fileSize: storedFile.fileSize,
-        mimeType: storedFile.mimeType,
-        clientId: associations.clientId || null,
-        contractId: associations.contractId || null,
-        invoiceId: associations.invoiceId || null,
-        paymentId: associations.paymentId || null,
-      },
-    });
+    transaction?.trackFile(storedFile.storagePath);
+    const documents = transaction?.tx.document ?? db.document;
+    try {
+      return await documents.create({
+        data: {
+          name: fileName,
+          type: type || "Other",
+          fileUrl: storedFile.fileUrl,
+          storagePath: storedFile.storagePath,
+          fileSize: storedFile.fileSize,
+          mimeType: storedFile.mimeType,
+          clientId: associations.clientId || null,
+          contractId: associations.contractId || null,
+          invoiceId: associations.invoiceId || null,
+          paymentId: associations.paymentId || null,
+        },
+      });
+    } catch (error) {
+      if (!transaction) await StorageService.deleteFile(storedFile.storagePath);
+      throw error;
+    }
   }
 
   static async deleteDocument(id: string) {

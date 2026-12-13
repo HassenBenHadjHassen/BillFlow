@@ -1,0 +1,275 @@
+import { randomBytes } from "node:crypto";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+import db from "@/lib/db";
+import { calculateInvoiceTotals, roundMoney } from "@/lib/financial";
+import { INVOICE_TAX_RATE } from "@/lib/invoice";
+import { ClientSchema, InvoiceFields, InvoiceItemSchema, InvoiceSchema, PaymentSchema } from "@/schemas";
+import { ClientService } from "@/services/client.service";
+import { DocumentService } from "@/services/document.service";
+import { InvoiceService } from "@/services/invoice.service";
+import { PaymentService } from "@/services/payment.service";
+import { PdfService } from "@/services/pdf.service";
+import { chatGptFile, downloadChatGptFile } from "./attachments";
+import { MCP_RESOURCE_METADATA_PATH, MCP_SCOPE, MCP_WRITE_SCOPE } from "./http-config";
+import { BillFlowActionError, operationId, operationResult, requestHash, runMutation, type BillFlowTransaction } from "./mutations";
+import { sendInvoice } from "./send-invoice";
+
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const requestId = z.string().trim().min(8).max(120).describe("A fresh unique ID for this action. Reuse it with the same details if retrying.");
+const recordId = z.string().regex(/^[A-Za-z0-9_:-]{1,120}$/);
+const date = z.string().date().describe("Calendar date in YYYY-MM-DD format (UTC).");
+const currency = z.string().regex(/^[A-Z]{3}$/);
+const invoicePatch = InvoiceFields.partial().extend({ vatNotice: InvoiceFields.shape.vatNotice.nullable() }).strict();
+const documentTypes = z.enum(["Contract", "SignedContract", "Invoice", "Receipt", "Quote", "TaxDocument", "Identification", "Other"]);
+
+function result(data: Record<string, unknown>): CallToolResult {
+  return { structuredContent: data, content: [{ type: "text", text: JSON.stringify(data) }] };
+}
+
+function unavailable(message: string): CallToolResult {
+  return { isError: true, content: [{ type: "text", text: message }] };
+}
+
+function key(id: string, prefix: string) {
+  return id.startsWith(`${prefix}:`) ? id.slice(prefix.length + 1) : id;
+}
+
+function url(base: URL, type: "client" | "invoice" | "document", id: string) {
+  return new URL(type === "document" ? `/documents#document-${encodeURIComponent(id)}` : `/${type}s/${encodeURIComponent(id)}`, base).href;
+}
+
+function invoiceResult(invoice: { id: string; invoiceNumber: string; status: string; currency: string; total: number; client: { email: string } }) {
+  return { id: invoice.id, invoiceNumber: invoice.invoiceNumber, status: invoice.status, currency: invoice.currency,
+    total: invoice.total, recipientEmail: invoice.client.email };
+}
+
+async function financialSummary(startDate: string, endDate: string) {
+  if (startDate > endDate) throw new BillFlowActionError("The start date must be on or before the end date.");
+  const start = new Date(`${startDate}T00:00:00Z`);
+  const end = new Date(`${endDate}T23:59:59.999Z`);
+  const [invoices, payments] = await db.$transaction([
+    db.invoice.findMany({ where: { isArchived: false, status: { notIn: ["Draft", "Cancelled"] }, issueDate: { lte: end } },
+      select: { issueDate: true, dueDate: true, total: true, currency: true, id: true } }),
+    db.payment.findMany({ where: { paymentDate: { lte: end }, invoice: { isArchived: false, status: { notIn: ["Draft", "Cancelled"] } } },
+      select: { paymentDate: true, invoiceId: true, amount: true, invoice: { select: { currency: true } } } }),
+  ]);
+  const totals = new Map<string, { currency: string; invoiced: number; collected: number; outstanding: number; overdue: number; invoiceCount: number; paymentCount: number }>();
+  const summaryFor = (code: string) => {
+    const currency = code.toUpperCase();
+    const summary = totals.get(currency) ?? { currency, invoiced: 0, collected: 0, outstanding: 0, overdue: 0, invoiceCount: 0, paymentCount: 0 };
+    totals.set(currency, summary);
+    return summary;
+  };
+  const paidByInvoice = new Map<string, number>();
+  for (const payment of payments) {
+    const amount = Math.round(roundMoney(payment.amount) * 100);
+    paidByInvoice.set(payment.invoiceId, (paidByInvoice.get(payment.invoiceId) ?? 0) + amount);
+    if (payment.paymentDate >= start) {
+      const summary = summaryFor(payment.invoice.currency);
+      summary.collected += amount;
+      summary.paymentCount++;
+    }
+  }
+  for (const invoice of invoices) {
+    const total = Math.round(roundMoney(invoice.total) * 100);
+    const balance = Math.max(0, total - (paidByInvoice.get(invoice.id) ?? 0));
+    if (invoice.issueDate < start && balance === 0) continue;
+    const summary = summaryFor(invoice.currency);
+    if (invoice.issueDate >= start) {
+      summary.invoiced += total;
+      summary.invoiceCount++;
+    }
+    summary.outstanding += balance;
+    if (invoice.dueDate.toISOString().slice(0, 10) < endDate) summary.overdue += balance;
+  }
+  return {
+    startDate, endDate, timezone: "UTC", balanceAsOf: endDate,
+    totals: [...totals.values()].sort((a, b) => a.currency.localeCompare(b.currency)).map((row) => ({
+      ...row, invoiced: row.invoiced / 100, collected: row.collected / 100, outstanding: row.outstanding / 100, overdue: row.overdue / 100,
+    })),
+  };
+}
+
+async function activeClient({ tx }: BillFlowTransaction, id: string) {
+  const client = await tx.client.findFirst({ where: { id: key(id, "client"), isArchived: false } });
+  if (!client) throw new BillFlowActionError("Choose an active client using list_clients.");
+  return client;
+}
+
+export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?: string[]) {
+  const readMeta = oauthScopes ? { securitySchemes: [{ type: "oauth2", scopes: oauthScopes }] } : undefined;
+  server.registerTool("list_clients", {
+    description: "List BillFlow clients and their billing contacts. Search by company, contact name, or email. Use the client ID for invoice and quote creation.",
+    inputSchema: { query: z.string().trim().max(200).optional(), cursor: recordId.optional(), limit: z.number().int().min(1).max(50).default(20), includeArchived: z.boolean().default(false) },
+    annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ query, cursor, limit, includeArchived }) => {
+    try {
+      const needle = { contains: query };
+      const clients = await db.client.findMany({
+        where: { ...(includeArchived ? {} : { isArchived: false }), ...(query ? { OR: [{ companyName: needle }, { contactName: needle }, { email: needle }] } : {}) },
+        orderBy: [{ companyName: "asc" }, { id: "asc" }], take: limit + 1,
+        ...(cursor && { cursor: { id: key(cursor, "client") }, skip: 1 }),
+        select: { id: true, companyName: true, contactName: true, email: true, phone: true, address: true, city: true,
+          postalCode: true, country: true, vatNumber: true, siret: true, isArchived: true },
+      });
+      const page = clients.slice(0, limit);
+      return result({ clients: page.map((client) => ({ ...client, url: url(base, "client", client.id) })), nextCursor: clients.length > limit ? page.at(-1)?.id : null });
+    } catch { return unavailable("BillFlow could not list clients. Try searching again without a cursor."); }
+  });
+
+  server.registerTool("get_financial_summary", {
+    description: "Get invoiced revenue and payments for an inclusive UTC date range, plus outstanding and overdue balances as of the end date. Uses active, non-draft, non-cancelled invoices and reports each currency separately.",
+    inputSchema: { startDate: date, endDate: date },
+    annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ startDate, endDate }) => {
+    try { return result(await financialSummary(startDate, endDate)); }
+    catch (error) { return unavailable(error instanceof BillFlowActionError ? error.message : "BillFlow could not calculate the financial summary."); }
+  });
+
+  // The local stdio server retains its read-only trust boundary.
+  if (!oauthScopes) return;
+  const scopes = [MCP_SCOPE, MCP_WRITE_SCOPE];
+  const writeMeta = { securitySchemes: [{ type: "oauth2", scopes }] };
+  const writeAnnotation = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+
+  function writeTool<S extends z.ZodRawShape>(name: string, description: string, schema: z.ZodObject<S>,
+    run: (input: z.output<z.ZodObject<S>>) => Promise<Record<string, unknown>>,
+    options: { destructive?: boolean; external?: boolean; file?: boolean } = {}) {
+    server.registerTool(name, {
+      description, inputSchema: schema,
+      annotations: { ...writeAnnotation, destructiveHint: options.destructive ?? false, openWorldHint: options.external ?? false },
+      _meta: { ...writeMeta, ...(options.file && { "openai/fileParams": ["file"] }) },
+    }, async (args, context) => {
+      if (!context.authInfo?.scopes.includes(MCP_WRITE_SCOPE)) {
+        const denied = unavailable("BillFlow needs your approval for write access before performing this action.");
+        denied._meta = { "mcp/www_authenticate": [
+          `Bearer error="insufficient_scope", scope="${scopes.join(" ")}", resource_metadata="${new URL(MCP_RESOURCE_METADATA_PATH, base).href}"`,
+        ] };
+        return denied;
+      }
+      try { return result(await run(schema.parse(args))); }
+      catch (error) {
+        if (error instanceof BillFlowActionError) return unavailable(error.message);
+        if (error instanceof z.ZodError) return unavailable(error.issues.map((issue) => issue.message).join(" "));
+        if (error instanceof Error && /^(Choose |An invoice |The invoice total |Upload rejected:|Invalid .* file:|File .*not supported|File type .*not supported)/.test(error.message)) return unavailable(error.message);
+        return unavailable("BillFlow could not complete this action. Check the original record and reuse the same request ID if retrying.");
+      }
+    });
+  }
+
+  writeTool("create_client", "Register a client in BillFlow. Confirm the company and billing email with the user before invoking this tool.",
+    ClientSchema.extend({ requestId }), async ({ requestId, ...input }) => {
+      const client = await runMutation("create_client", requestId, input, async ({ tx }) => {
+        const email = input.email.trim().toLowerCase();
+        const companyName = input.companyName.trim();
+        if (companyName.length < 2) throw new BillFlowActionError("Enter the client’s company name.");
+        const duplicates = await tx.client.findMany({ where: { companyName: { equals: companyName } }, select: { email: true } });
+        if (duplicates.some((existing) => existing.email.toLowerCase() === email)) throw new BillFlowActionError("A client with that company name and email already exists.");
+        const created = await ClientService.createClient({ ...input, email, companyName }, tx);
+        return { id: created.id, companyName: created.companyName, email: created.email };
+      });
+      return { ...client, url: url(base, "client", client.id) };
+    });
+
+  writeTool("create_invoice", "Generate a draft invoice and its PDF. Use an existing client ID and get confirmation of the issue date, due date, currency, and line items before creating it. Call send_invoice separately when authorized to email it.",
+    InvoiceFields.extend({ requestId }), async ({ requestId, ...input }) => {
+      const data = InvoiceSchema.parse({ ...input, clientId: key(input.clientId, "client"), contractId: input.contractId ? key(input.contractId, "contract") : input.contractId });
+      const invoice = await runMutation("create_invoice", requestId, data, async (transaction) => invoiceResult(await InvoiceService.createInvoice(data, { transaction })));
+      return { ...invoice, url: url(base, "invoice", invoice.id) };
+    });
+
+  writeTool("update_invoice", "Update a draft invoice and regenerate its PDF. Supply only the fields to change. If items is present, it replaces all line items. Confirm changes with the user before editing.",
+    z.object({ requestId, invoiceId: recordId, changes: invoicePatch }), async ({ requestId, invoiceId, changes }) => {
+      if (!Object.keys(changes).length) throw new BillFlowActionError("Provide at least one invoice field to change.");
+      const id = key(invoiceId, "invoice");
+      const invoice = await runMutation("update_invoice", requestId, { id, changes }, async (transaction) => {
+        const send = await transaction.tx.mcpOperation.findUnique({ where: { id: operationId("send_invoice", id) } });
+        if (send) throw new BillFlowActionError("This invoice has been emailed or its delivery is still being checked. Review the invoice in BillFlow before editing it.");
+        return invoiceResult(await InvoiceService.updateDraft(id, changes, transaction));
+      });
+      return { ...invoice, url: url(base, "invoice", invoice.id) };
+    }, { destructive: true });
+
+  writeTool("create_quote", "Generate a quotation PDF and store it under Quotes in the BillFlow document vault. A quote does not create an invoice. Confirm the client, dates, currency, and line items.",
+    z.object({ requestId, clientId: recordId, issueDate: date, validUntil: date, currency, notes: z.string().max(5000).optional(), items: z.array(InvoiceItemSchema).min(1).max(100) }),
+    async ({ requestId, ...input }) => {
+      if (input.validUntil < input.issueDate) throw new BillFlowActionError("The quotation cannot expire before its issue date.");
+      const quote = await runMutation("create_quote", requestId, input, async (transaction) => {
+        const client = await activeClient(transaction, input.clientId);
+        const company = await transaction.tx.companySettings.findFirst() || { companyName: "My Business" };
+        const number = `DEVIS-${input.issueDate.replaceAll("-", "")}-${randomBytes(5).toString("hex").toUpperCase()}`;
+        const items = input.items.map((item) => ({ ...item, taxRate: INVOICE_TAX_RATE, total: roundMoney(item.quantity * item.unitPrice) }));
+        const totals = calculateInvoiceTotals(items);
+        if (!Number.isSafeInteger(Math.round(totals.total * 100))) throw new BillFlowActionError("The quote total is too large.");
+        const pdf = await PdfService.generateInvoicePdf({ company, client, items, invoice: {
+          id: number, invoiceNumber: number, issueDate: new Date(input.issueDate), dueDate: new Date(input.validUntil),
+          currency: input.currency, taxRate: INVOICE_TAX_RATE, status: "Draft", notes: input.notes, ...totals,
+        } }, "quote");
+        const doc = await DocumentService.uploadDocument(pdf, `${number}.pdf`, "application/pdf", "Quote", { clientId: client.id }, transaction);
+        return { id: `document:${doc.id}`, quoteNumber: number, currency: input.currency, total: totals.total, validUntil: input.validUntil };
+      });
+      return { ...quote, url: url(base, "document", key(quote.id, "document")) };
+    });
+
+  writeTool("record_payment", "Register a payment already received against an invoice. Confirm the invoice, amount and currency, payment date, and method. This updates BillFlow’s ledger and does not charge the client.",
+    PaymentSchema.extend({ requestId, currency, amount: z.number().finite().min(0.01), paymentDate: date }), async ({ requestId, currency, ...input }) => {
+      const invoiceId = key(input.invoiceId, "invoice");
+      const payment = await runMutation("record_payment", requestId, { ...input, currency, invoiceId }, async ({ tx }) => {
+        const invoice = await tx.invoice.findFirst({ where: { id: invoiceId, isArchived: false, status: { not: "Cancelled" } },
+          include: { payments: { select: { amount: true, reference: true } } } });
+        if (!invoice) throw new BillFlowActionError("Choose an active invoice before recording payment.");
+        if (invoice.currency !== currency) throw new BillFlowActionError(`Record the payment in the invoice currency (${invoice.currency}).`);
+        const amount = roundMoney(input.amount);
+        const paid = roundMoney(invoice.payments.reduce((sum, item) => sum + item.amount, 0));
+        if (!Number.isSafeInteger(Math.round(amount * 100)) || amount > roundMoney(invoice.total - paid)) {
+          throw new BillFlowActionError("The payment must fit within the invoice’s remaining balance.");
+        }
+        if (input.reference && invoice.payments.some((item) => item.reference === input.reference)) {
+          throw new BillFlowActionError("A payment with that reference is already recorded for this invoice.");
+        }
+        const saved = await PaymentService.recordPayment({ ...input, amount, invoiceId }, tx);
+        const updated = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, select: { status: true } });
+        return { paymentId: saved.id, invoiceId, currency, amount: saved.amount, remainingBalance: roundMoney(invoice.total - paid - saved.amount), status: updated.status };
+      });
+      return { ...payment, url: url(base, "invoice", invoiceId) };
+    });
+
+  writeTool("send_invoice", "Email the invoice PDF to the client’s saved billing address. Ask the user to confirm the invoice and the exact recipient before invoking. BillFlow checks the supplied email against the client record and prevents duplicate deliveries.",
+    z.object({ invoiceId: recordId, recipientEmail: z.string().trim().email() }), async ({ invoiceId, recipientEmail }) => {
+      const delivery = await sendInvoice(invoiceId, recipientEmail);
+      return { ...delivery, url: url(base, "invoice", delivery.invoiceId) };
+    }, { external: true });
+
+  writeTool("upload_document", "Store a file attached in ChatGPT in the BillFlow document vault. Confirm its category and any client, contract, or invoice association. Supply a descriptive filename with an extension when the attachment lacks one.",
+    z.object({ requestId, file: chatGptFile, name: z.string().trim().min(1).max(200).optional(), type: documentTypes.default("Other"),
+      clientId: recordId.optional(), contractId: recordId.optional(), invoiceId: recordId.optional() }), async ({ requestId, file, ...input }) => {
+      const identity = { ...input, fileId: file.file_id, fileName: file.file_name, mimeType: file.mime_type };
+      const replay = await db.mcpOperation.findUnique({ where: { id: operationId("upload_document", requestId) } });
+      const saved = replay ? operationResult<{ id: string; name: string; type: string; fileSize: number }>(replay, requestHash(identity)) :
+        await uploadDocument(requestId, identity, file, input);
+      return { ...saved, id: `document:${saved.id}`, url: url(base, "document", saved.id) };
+    }, { external: true, file: true });
+}
+
+async function uploadDocument(request: string, identity: unknown, file: z.infer<typeof chatGptFile>, input: {
+  name?: string; type: string; clientId?: string; contractId?: string; invoiceId?: string;
+}) {
+  const download = await downloadChatGptFile(file, input.name);
+  return runMutation("upload_document", request, identity, async (transaction) => {
+    const { tx } = transaction;
+    const invoice = input.invoiceId && await tx.invoice.findFirst({ where: { id: key(input.invoiceId, "invoice"), isArchived: false } });
+    if (input.invoiceId && !invoice) throw new BillFlowActionError("Choose an active invoice for this document.");
+    const contractId = input.contractId ? key(input.contractId, "contract") : invoice ? invoice.contractId : null;
+    const contract = contractId && await tx.contract.findFirst({ where: { id: contractId, isArchived: false } });
+    if (contractId && !contract) throw new BillFlowActionError("Choose an active contract for this document.");
+    const clientId = input.clientId ? key(input.clientId, "client") : (invoice && invoice.clientId) || (contract && contract.clientId) || null;
+    if ((invoice && (invoice.clientId !== clientId || (input.contractId && invoice.contractId !== contractId))) ||
+        (contract && contract.clientId !== clientId)) throw new BillFlowActionError("The selected invoice, contract and client must belong together.");
+    if (clientId) await activeClient(transaction, clientId);
+    const doc = await DocumentService.uploadDocument(download.buffer, download.filename, download.mimeType, input.type,
+      { clientId, contractId, invoiceId: (invoice && invoice.id) || null }, transaction);
+    return { id: doc.id, name: doc.name, type: doc.type, fileSize: doc.fileSize };
+  });
+}

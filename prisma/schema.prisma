@@ -67,6 +67,13 @@ model Verification {
   @@index([identifier])
 }
 
+model McpOperation {
+  id          String   @id
+  requestHash String
+  result      String?
+  createdAt   DateTime @default(now())
+}
+
 model Client {
   id          String     @id @default(cuid())
   companyName String

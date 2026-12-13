@@ -1,13 +1,41 @@
 import db from "@/lib/db";
-import { InvoiceInput, SaveInvoiceInput } from "@/schemas";
+import { InvoiceSchema, type InvoiceInput, type SaveInvoiceInput } from "@/schemas";
 import { calculateInvoiceTotals, calculateInvoicePaymentStatus, roundMoney } from "@/lib/financial";
 import { formatInvoiceNumber, INVOICE_TAX_RATE } from "@/lib/invoice";
-import { PdfService } from "./pdf.service";
+import { PdfService, type InvoicePdfData } from "./pdf.service";
 import { StorageService } from "./storage.service";
 import type { Prisma } from "@prisma/client";
 
 const itemOrder = [{ position: "asc" }, { createdAt: "asc" }] satisfies Prisma.InvoiceItemOrderByWithRelationInput[];
 const defaultCompany = { companyName: "My Business", country: "France", invoiceNotes: null };
+
+type InvoiceTransaction = { tx: Prisma.TransactionClient; trackFile: (storagePath: string) => void };
+type DraftInvoicePatch = Partial<Omit<InvoiceInput, "vatNotice">> & { vatNotice?: InvoiceInput["vatNotice"] | null };
+
+function prepareItems(input: InvoiceInput["items"]) {
+  const items = input.map((item, position) => ({
+    ...item, position, taxRate: INVOICE_TAX_RATE, total: roundMoney(item.quantity * item.unitPrice),
+  }));
+  const totals = calculateInvoiceTotals(items);
+  if (!Number.isSafeInteger(Math.round(totals.total * 100))) throw new Error("The invoice total is too large.");
+  return { items, totals };
+}
+
+async function saveGeneratedPdf(invoice: InvoicePdfData["invoice"] & {
+  client: InvoicePdfData["client"] & { id: string };
+  contract: InvoicePdfData["contract"];
+  items: InvoicePdfData["items"];
+  contractId: string | null;
+}, company: InvoicePdfData["company"], { tx, trackFile }: InvoiceTransaction) {
+  const pdf = await PdfService.generateAndSaveInvoicePdf({ invoice, client: invoice.client, contract: invoice.contract, items: invoice.items, company });
+  trackFile(pdf.storagePath);
+  await tx.invoice.update({ where: { id: invoice.id }, data: { pdfUrl: pdf.fileUrl } });
+  await tx.document.create({ data: {
+    name: pdf.name, type: "Invoice", fileUrl: pdf.fileUrl, storagePath: pdf.storagePath, fileSize: pdf.fileSize,
+    mimeType: pdf.mimeType, clientId: invoice.client.id, contractId: invoice.contractId, invoiceId: invoice.id,
+  } });
+  return pdf.fileUrl;
+}
 
 export class InvoiceService {
   /** Generates an invoice name from today's date and the client's company. */
@@ -423,95 +451,120 @@ export class InvoiceService {
     });
   }
 
-  static async createInvoice(data: InvoiceInput, options?: { autoSend?: boolean }) {
-    const items = data.items.map((item, position) => ({
-      ...item,
-      position,
-      taxRate: INVOICE_TAX_RATE,
-      total: roundMoney(item.quantity * item.unitPrice),
-    }));
-    const totals = calculateInvoiceTotals(items);
-    if (!Number.isSafeInteger(Math.round(totals.total * 100))) {
-      throw new Error("The invoice total is too large.");
-    }
+  static async createInvoice(data: InvoiceInput, options?: { autoSend?: boolean; transaction?: InvoiceTransaction }) {
+    const { items, totals } = prepareItems(data.items);
+    const create = async ({ tx, trackFile }: InvoiceTransaction) => {
+      const client = await tx.client.findUnique({ where: { id: data.clientId } });
+      if (!client || client.isArchived) throw new Error("Choose an active client.");
+      if (data.contractId) {
+        const contract = await tx.contract.findUnique({ where: { id: data.contractId } });
+        if (!contract || contract.isArchived || contract.clientId !== client.id) {
+          throw new Error("Choose a contract belonging to this client.");
+        }
+      }
+
+      const baseNumber = data.invoiceNumber || formatInvoiceNumber(client.companyName);
+      let invoiceNumber = baseNumber;
+      const matches = await tx.invoice.findMany({
+        where: { invoiceNumber: { startsWith: baseNumber } },
+        select: { invoiceNumber: true },
+      });
+      const usedNumbers = new Set(matches.map((match) => match.invoiceNumber));
+      if (data.invoiceNumber && usedNumbers.has(invoiceNumber)) {
+        throw new Error("An invoice with this number already exists.");
+      }
+      for (let suffix = 2; usedNumbers.has(invoiceNumber); suffix++) {
+        invoiceNumber = baseNumber + "-" + suffix;
+      }
+
+      const company = await tx.companySettings.findFirst() || defaultCompany;
+      const issueDate = new Date(data.issueDate);
+      const invoice = await tx.invoice.create({
+        data: {
+          clientId: client.id,
+          contractId: data.contractId || null,
+          invoiceNumber,
+          issueDate,
+          dueDate: new Date(data.dueDate),
+          currency: data.currency,
+          ...totals,
+          taxRate: INVOICE_TAX_RATE,
+          status: options?.autoSend ? "Sent" : "Draft",
+          notes: data.notes?.trim() ?? company.invoiceNotes,
+          showUnitPrice: data.showUnitPrice,
+          vatNotice: data.vatNotice,
+          billingPeriodStart: data.billingPeriodStart ? new Date(data.billingPeriodStart) : null,
+          billingPeriodEnd: data.billingPeriodEnd ? new Date(data.billingPeriodEnd) : null,
+          items: { create: items },
+        },
+        include: { client: true, contract: true, items: { orderBy: itemOrder } },
+      });
+
+      const pdfUrl = await saveGeneratedPdf(invoice, company, { tx, trackFile });
+      return { ...invoice, pdfUrl };
+    };
+    if (options?.transaction) return create(options.transaction);
 
     let storedPath: string | undefined;
     try {
-      return await db.$transaction(async (tx) => {
-        const client = await tx.client.findUnique({ where: { id: data.clientId } });
-        if (!client || client.isArchived) throw new Error("Choose an active client.");
-        if (data.contractId) {
-          const contract = await tx.contract.findUnique({ where: { id: data.contractId } });
-          if (!contract || contract.isArchived || contract.clientId !== client.id) {
-            throw new Error("Choose a contract belonging to this client.");
-          }
-        }
-
-        const baseNumber = data.invoiceNumber || formatInvoiceNumber(client.companyName);
-        let invoiceNumber = baseNumber;
-        const matches = await tx.invoice.findMany({
-          where: { invoiceNumber: { startsWith: baseNumber } },
-          select: { invoiceNumber: true },
-        });
-        const usedNumbers = new Set(matches.map((match) => match.invoiceNumber));
-        if (data.invoiceNumber && usedNumbers.has(invoiceNumber)) {
-          throw new Error("An invoice with this number already exists.");
-        }
-        for (let suffix = 2; usedNumbers.has(invoiceNumber); suffix++) {
-          invoiceNumber = baseNumber + "-" + suffix;
-        }
-
-        const company = await tx.companySettings.findFirst() || defaultCompany;
-        const issueDate = new Date(data.issueDate);
-        const invoice = await tx.invoice.create({
-          data: {
-            clientId: client.id,
-            contractId: data.contractId || null,
-            invoiceNumber,
-            issueDate,
-            dueDate: new Date(data.dueDate),
-            currency: data.currency,
-            ...totals,
-            taxRate: INVOICE_TAX_RATE,
-            status: options?.autoSend ? "Sent" : "Draft",
-            notes: data.notes?.trim() ?? company.invoiceNotes,
-            showUnitPrice: data.showUnitPrice,
-            vatNotice: data.vatNotice,
-            billingPeriodStart: data.billingPeriodStart ? new Date(data.billingPeriodStart) : null,
-            billingPeriodEnd: data.billingPeriodEnd ? new Date(data.billingPeriodEnd) : null,
-            items: { create: items },
-          },
-          include: { client: true, contract: true, items: { orderBy: itemOrder } },
-        });
-
-        const pdf = await PdfService.generateAndSaveInvoicePdf({
-          invoice,
-          client: invoice.client,
-          contract: invoice.contract,
-          items: invoice.items,
-          company,
-        });
-        storedPath = pdf.storagePath;
-        await tx.invoice.update({ where: { id: invoice.id }, data: { pdfUrl: pdf.fileUrl } });
-        await tx.document.create({
-          data: {
-            name: pdf.name,
-            type: "Invoice",
-            fileUrl: pdf.fileUrl,
-            storagePath: pdf.storagePath,
-            fileSize: pdf.fileSize,
-            mimeType: pdf.mimeType,
-            clientId: invoice.clientId,
-            contractId: invoice.contractId,
-            invoiceId: invoice.id,
-          },
-        });
-        return { ...invoice, pdfUrl: pdf.fileUrl };
-      });
+      return await db.$transaction((tx) => create({ tx, trackFile: (value) => { storedPath = value; } }));
     } catch (error) {
       if (storedPath) await StorageService.deleteFile(storedPath);
       throw error;
     }
+  }
+
+  static async updateDraft(id: string, patch: DraftInvoicePatch, transaction: InvoiceTransaction) {
+    const { tx } = transaction;
+    const current = await tx.invoice.findUnique({
+      where: { id }, include: { items: { orderBy: itemOrder }, _count: { select: { payments: true } } },
+    });
+    if (!current || current.isArchived || current.status !== "Draft" || current._count.payments) {
+      throw new Error("Choose an active draft invoice without recorded payments.");
+    }
+
+    const { vatNotice, ...changes } = patch;
+    // Imported drafts may lack item rows. Validate the remaining fields without replacing their totals.
+    const validationItems = current.items.length ? current.items : [{ description: "Existing invoice", quantity: 1, unitPrice: current.subtotal }];
+    const data = InvoiceSchema.parse({
+      ...current,
+      issueDate: current.issueDate.toISOString(),
+      dueDate: current.dueDate.toISOString(),
+      billingPeriodStart: current.billingPeriodStart?.toISOString() ?? null,
+      billingPeriodEnd: current.billingPeriodEnd?.toISOString() ?? null,
+      vatNotice: vatNotice ?? undefined,
+      items: validationItems,
+      ...changes,
+    });
+    const client = await tx.client.findFirst({ where: { id: data.clientId, isArchived: false } });
+    if (!client) throw new Error("Choose an active client.");
+    if (data.contractId && !await tx.contract.findFirst({ where: { id: data.contractId, clientId: client.id, isArchived: false } })) {
+      throw new Error("Choose an active contract belonging to this client.");
+    }
+    if (data.invoiceNumber !== current.invoiceNumber && await tx.invoice.findFirst({ where: { invoiceNumber: data.invoiceNumber } })) {
+      throw new Error("An invoice with this number already exists.");
+    }
+
+    const replacement = patch.items ? prepareItems(data.items) : null;
+    const invoice = await tx.invoice.update({
+      where: { id },
+      data: {
+        clientId: data.clientId, contractId: data.contractId || null, invoiceNumber: data.invoiceNumber,
+        issueDate: new Date(data.issueDate), dueDate: new Date(data.dueDate), currency: data.currency,
+        notes: data.notes ?? null, showUnitPrice: data.showUnitPrice,
+        vatNotice: vatNotice === undefined ? current.vatNotice : vatNotice,
+        billingPeriodStart: data.billingPeriodStart ? new Date(data.billingPeriodStart) : null,
+        billingPeriodEnd: data.billingPeriodEnd ? new Date(data.billingPeriodEnd) : null,
+        ...(replacement && { ...replacement.totals, taxRate: INVOICE_TAX_RATE, items: { deleteMany: {}, create: replacement.items } }),
+      },
+      include: { client: true, contract: true, items: { orderBy: itemOrder } },
+    });
+    if (current.pdfUrl) await tx.document.updateMany({
+      where: { invoiceId: id, type: "Invoice", fileUrl: current.pdfUrl }, data: { isArchived: true },
+    });
+    const company = await tx.companySettings.findFirst() || defaultCompany;
+    const pdfUrl = await saveGeneratedPdf(invoice, company, transaction);
+    return { ...invoice, pdfUrl };
   }
 
   static async updateInvoiceStatus(id: string, newStatus: string) {

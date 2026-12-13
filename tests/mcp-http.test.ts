@@ -7,9 +7,13 @@ import { GET as resourceMetadata } from "@/app/.well-known/oauth-protected-resou
 import { POST as mcp } from "@/app/mcp/route";
 import { GET as consent, POST as authorize } from "@/app/mcp/oauth/authorize/route";
 import { POST as token } from "@/app/mcp/oauth/token/route";
-import { CHATGPT_CALLBACK, MCP_CLIENT_ID, MCP_SCOPE } from "@/lib/mcp/http-config";
+import { CHATGPT_CALLBACK, MCP_CLIENT_ID, MCP_SCOPE, MCP_SCOPES, MCP_WRITE_SCOPE } from "@/lib/mcp/http-config";
+import { operationId } from "@/lib/mcp/mutations";
+import { StorageService } from "@/services/storage.service";
 
 vi.mock("@/lib/auth", () => ({ getSession: vi.fn() }));
+const { smtp } = vi.hoisted(() => ({ smtp: vi.fn().mockResolvedValue(undefined) }));
+vi.mock("@/services/invoice-mail.service", () => ({ getInvoiceMailer: () => smtp }));
 
 const origin = "https://billflow.example";
 const resource = `${origin}/mcp`;
@@ -65,7 +69,7 @@ it("advertises OAuth discovery without exposing MCP tools and enforces owner con
   const anonymous = await mcp(rpc("tools/list"));
   expect(anonymous.status).toBe(401);
   expect(anonymous.headers.get("WWW-Authenticate")).toContain(`${origin}/.well-known/oauth-protected-resource/mcp`);
-  expect(await resourceMetadata().json()).toMatchObject({ resource, authorization_servers: [origin], scopes_supported: [MCP_SCOPE] });
+  expect(await resourceMetadata().json()).toMatchObject({ resource, authorization_servers: [origin], scopes_supported: MCP_SCOPES });
   expect(await issuerMetadata().json()).toMatchObject({ issuer: origin, code_challenge_methods_supported: ["S256"] });
 
   vi.mocked(getSession).mockResolvedValue(null);
@@ -113,8 +117,17 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
   const list = await mcp(rpc("tools/list", issued.access_token));
   expect(list.status).toBe(200);
   const { result } = await list.json();
-  expect(result.tools).toHaveLength(3);
+  expect(result.tools.map((tool: { name: string }) => tool.name)).toEqual([
+    "search", "fetch", "billflow_collections", "list_clients", "get_financial_summary", "create_client", "create_invoice",
+    "update_invoice", "create_quote", "record_payment", "send_invoice", "upload_document",
+  ]);
   expect(result.tools[0]._meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE] }]);
+  const blocked = await mcp(rpc("tools/call", issued.access_token, { name: "create_client", arguments: {
+    requestId: "readonly-scope", companyName: "Read-only client", email: "readonly@example.invalid",
+  } }));
+  expect((await blocked.json()).result).toMatchObject({ isError: true, _meta: {
+    "mcp/www_authenticate": [expect.stringContaining("insufficient_scope")],
+  } });
 
   const refresh = { grant_type: "refresh_token", refresh_token: issued.refresh_token, resource };
   const credentials = { Authorization: `Basic ${Buffer.from(`${MCP_CLIENT_ID}:${secret}`).toString("base64")}` };
@@ -123,4 +136,107 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
 
   vi.stubEnv("BILLFLOW_MCP_CLIENT_SECRET", randomBytes(32).toString("hex"));
   expect((await mcp(rpc("tools/list", issued.access_token))).status).toBe(401);
+  vi.stubEnv("BILLFLOW_MCP_CLIENT_SECRET", secret);
 });
+
+it("creates records with write consent, replays writes safely, and reads the resulting balances and quote", async () => {
+  const writeQuery = new URLSearchParams(query);
+  writeQuery.set("scope", `${MCP_SCOPE} ${MCP_WRITE_SCOPE}`);
+  vi.mocked(getSession).mockResolvedValue({ id: ownerId, email, name: "OAuth test owner" });
+  const page = await consent(new Request(`${origin}/mcp/oauth/authorize?${writeQuery}`));
+  expect(await page.text()).toContain("Allow read and write access");
+  const approval = await authorize(form("/mcp/oauth/authorize", { decision: "approve", query: writeQuery.toString() }, { Origin: origin }));
+  expect(approval.status).toBe(303);
+  const code = new URL(approval.headers.get("Location")!).searchParams.get("code")!;
+  const exchange = await token(form("/mcp/oauth/token", {
+    grant_type: "authorization_code", client_id: MCP_CLIENT_ID, client_secret: secret, code, redirect_uri: CHATGPT_CALLBACK,
+    code_verifier: verifier, resource,
+  }));
+  expect(exchange.status).toBe(200);
+  const issued = await exchange.json();
+  expect(issued.scope).toBe(`${MCP_SCOPE} ${MCP_WRITE_SCOPE}`);
+
+  async function call(name: string, args: Record<string, unknown>, expectError = false) {
+    const response = await mcp(rpc("tools/call", issued.access_token, { name, arguments: args }));
+    expect(response.status).toBe(200);
+    const { result } = await response.json();
+    if (expectError) {
+      expect(result.isError).toBe(true);
+      return result.content[0];
+    }
+    expect(result.isError, result.content?.[0]?.text).toBeFalsy();
+    return result.structuredContent;
+  }
+
+  const suffix = randomBytes(6).toString("hex");
+  const billingEmail = `billing-${suffix}@example.invalid`;
+  const request = (tool: string) => `workflow-${suffix}-${tool}`;
+  const client = await call("create_client", { requestId: request("create_client"), companyName: `MCP Client ${suffix}`, email: billingEmail });
+  const operations = ["create_client", "create_invoice", "update_invoice", "create_quote", "upload_document", "record_payment"];
+  let invoiceId: string | undefined;
+  try {
+    const clients = await call("list_clients", { query: suffix });
+    expect(clients.clients).toMatchObject([{ id: client.id, email: billingEmail }]);
+
+    const items = [{ description: "Design services", quantity: 2, unitPrice: 125 }];
+    const input = { requestId: request("create_invoice"), clientId: client.id, issueDate: "2032-05-01", dueDate: "2032-05-12", currency: "XTS", items };
+    const invoice = await call("create_invoice", input);
+    invoiceId = invoice.id;
+    expect(invoice).toMatchObject({ status: "Draft", total: 250 });
+    expect(await call("create_invoice", input)).toEqual(invoice);
+    expect(await call("create_invoice", { ...input, currency: "USD" }, true)).toMatchObject({ text: expect.stringContaining("different details") });
+
+    expect(await call("update_invoice", { requestId: request("update_invoice"), invoiceId, changes: {
+      items: [...items, { description: "Review", quantity: 1, unitPrice: 50 }],
+    } })).toMatchObject({ id: invoiceId, status: "Draft", total: 300 });
+    expect(await db.document.count({ where: { invoiceId, type: "Invoice", isArchived: false } })).toBe(1);
+
+    const quote = await call("create_quote", { requestId: request("create_quote"), clientId: client.id,
+      issueDate: "2032-05-01", validUntil: "2032-06-01", currency: "EUR", items });
+    expect(quote).toMatchObject({ quoteNumber: expect.stringMatching(/^DEVIS-/), total: 250 });
+    expect(await call("fetch", { id: quote.id })).toMatchObject({ text: expect.stringMatching(/DEVIS[\s\S]*Valable/) });
+
+    const file = { download_url: "https://files.oaiusercontent.com/test?sig=fixture", file_id: `file-${suffix}`, mime_type: "text/plain", file_name: "receipt.txt" };
+    const fetch = vi.fn().mockResolvedValue(new Response("Administrative document fixture"));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const upload = { requestId: request("upload_document"), type: "Receipt", clientId: client.id, invoiceId, file };
+      expect(await call("upload_document", { ...upload, file: { ...file, download_url: "https://example.invalid/file" } }, true))
+        .toMatchObject({ text: expect.stringContaining("Attach a file") });
+      const document = await call("upload_document", upload);
+      expect(document).toMatchObject({ name: "receipt.txt", type: "Receipt" });
+      expect(await call("upload_document", { ...upload, file: { ...file, download_url: `${file.download_url}2` } })).toEqual(document);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllGlobals(); }
+
+    expect(await call("send_invoice", { invoiceId, recipientEmail: "unrelated@example.invalid" }, true)).toMatchObject({ text: expect.stringContaining("must match") });
+    expect(smtp).not.toHaveBeenCalled();
+    const delivery = await call("send_invoice", { invoiceId, recipientEmail: billingEmail });
+    expect(delivery).toMatchObject({ status: "Sent", recipient: billingEmail });
+    expect(await call("send_invoice", { invoiceId, recipientEmail: billingEmail })).toEqual(delivery);
+    expect(smtp).toHaveBeenCalledTimes(1);
+    expect(smtp.mock.calls[0][0].pdf.subarray(0, 5).toString()).toBe("%PDF-");
+    expect(await call("update_invoice", { requestId: request("late-update"), invoiceId, changes: { notes: "Changed" } }, true))
+      .toMatchObject({ text: expect.stringContaining("has been emailed") });
+
+    const payment = { requestId: request("record_payment"), invoiceId, amount: 100, currency: "XTS", paymentDate: "2032-05-08", paymentMethod: "BankTransfer" };
+    const paid = await call("record_payment", payment);
+    expect(paid).toMatchObject({ amount: 100, remainingBalance: 200 });
+    expect(await call("record_payment", payment)).toEqual(paid);
+    expect(await call("record_payment", { ...payment, requestId: request("overpayment"), amount: 250 }, true)).toMatchObject({ text: expect.stringContaining("remaining balance") });
+    const summary = await call("get_financial_summary", { startDate: "2032-05-01", endDate: "2032-05-31" });
+    expect(summary.totals).toContainEqual({ currency: "XTS", invoiced: 300, collected: 100, outstanding: 200, overdue: 200, invoiceCount: 1, paymentCount: 1 });
+  } finally {
+    const documents = await db.document.findMany({ where: { clientId: client.id }, select: { storagePath: true } });
+    await Promise.all(documents.map(({ storagePath }) => StorageService.deleteFile(storagePath)));
+    await db.document.deleteMany({ where: { clientId: client.id } });
+    if (invoiceId) {
+      await db.payment.deleteMany({ where: { invoiceId } });
+      await db.invoice.delete({ where: { id: invoiceId } });
+    }
+    await db.client.delete({ where: { id: client.id } });
+    const operationIds = operations.map((tool) => operationId(tool, request(tool)));
+    if (invoiceId) operationIds.push(operationId("send_invoice", invoiceId));
+    await db.mcpOperation.deleteMany({ where: { id: { in: operationIds } } });
+  }
+}, 25_000);

@@ -92,10 +92,12 @@ function wrap(text: string, font: PDFFont, size: number, width: number): string[
 }
 
 export class PdfService {
-  static async generateInvoicePdf(data: InvoicePdfData): Promise<Uint8Array> {
+  static async generateInvoicePdf(data: InvoicePdfData, kind: "invoice" | "quote" = "invoice"): Promise<Uint8Array> {
     const { invoice, company, client, contract } = data;
     const doc = await PDFDocument.create();
-    doc.setTitle("Facture " + invoice.invoiceNumber);
+    const isQuote = kind === "quote";
+    const title = isQuote ? "Devis" : "Facture";
+    doc.setTitle(title + " " + invoice.invoiceNumber);
     const regular = await doc.embedFont(StandardFonts.Helvetica);
     const bold = await doc.embedFont(StandardFonts.HelveticaBold);
     const italic = await doc.embedFont(StandardFonts.HelveticaOblique);
@@ -138,7 +140,7 @@ export class PdfService {
     function nextPage() {
       page = doc.addPage(pageSize);
       y = top;
-      draw("FACTURE", margin, y - 7, 11, bold);
+      draw(title.toUpperCase(), margin, y - 7, 11, bold);
       aligned("N° " + invoice.invoiceNumber, right, y - 7, 9, { font: bold, color: accent, width: contentWidth - 65 });
       y -= 18;
       line(y);
@@ -149,7 +151,7 @@ export class PdfService {
       if (y - height < bottom) nextPage();
     }
 
-    draw("FACTURE", margin, y - 23, 27, bold);
+    draw(title.toUpperCase(), margin, y - 23, 27, bold);
     const logo = getInvoiceLogo(company.logo);
     if (logo) {
       try {
@@ -181,7 +183,11 @@ export class PdfService {
           .map((value) => ({ value, size: detailSize, font: regular, color: text }))),
       ];
     }
-    const billingLines = invoiceBillingDetails(invoice, company, contract).flatMap(({ label, value, emphasis }): CardLine[] => {
+    const billingFields = isQuote ? [
+      { label: "Date d’émission", value: invoice.issueDate.toISOString().slice(0, 10), emphasis: true },
+      { label: "Valable jusqu’au", value: invoice.dueDate.toISOString().slice(0, 10), emphasis: true },
+    ] : invoiceBillingDetails(invoice, company, contract);
+    const billingLines = billingFields.flatMap(({ label, value, emphasis }): CardLine[] => {
       const prefix = label + " : ";
       if (emphasis) return [{ value, prefix, size: detailSize, font: bold, color: ink }];
       return wrap(clean(prefix + value), regular, detailSize, cardTextWidth)
@@ -190,7 +196,7 @@ export class PdfService {
     const cards = [
       { heading: invoiceLabels.issuer, lines: partyLines(invoicePartyBlock(company)) },
       { heading: invoiceLabels.client, lines: partyLines(invoicePartyBlock(client, true)) },
-      { heading: invoiceLabels.billing, lines: billingLines },
+      { heading: isQuote ? "Détails du devis" : invoiceLabels.billing, lines: billingLines },
     ];
     const cardRows = Math.max(...cards.map((card) => card.lines.length));
     let cardOffset = 0;
@@ -280,7 +286,7 @@ export class PdfService {
     draw("TVA (" + invoice.taxRate + "%) :", totalsX + 9, y - 31, 8.5, regular, text);
     aligned(money(invoice.taxAmount), totalX, y - 31, 8.5, { font: bold, width: 99 });
     line(y - 40, totalsX + 9, totalX, divider, 0.85);
-    draw(invoiceLabels.net, totalsX + 9, y - 56, 10, bold);
+    draw(isQuote ? "Total du devis :" : invoiceLabels.net, totalsX + 9, y - 56, 10, bold);
     aligned(money(invoice.total), totalX, y - 56, 11, { font: bold, color: accent, width: 99 });
     y -= 67;
 
@@ -297,7 +303,7 @@ export class PdfService {
       y -= height;
     }
 
-    const bank = invoiceBankDetails(company);
+    const bank = isQuote ? [] : invoiceBankDetails(company);
     if (bank.length) {
       const detailWidth = contentWidth - 18;
       const rows: Array<Array<{ value: string; x: number }>> = [[]];
@@ -329,7 +335,7 @@ export class PdfService {
       }
     }
 
-    const notes = invoice.notes ?? company.invoiceNotes;
+    const notes = isQuote ? invoice.notes : invoice.notes ?? company.invoiceNotes;
     if (notes?.trim()) {
       y -= 18;
       ensureSpace(27);
