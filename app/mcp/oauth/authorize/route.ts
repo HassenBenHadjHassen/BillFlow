@@ -20,7 +20,7 @@ function failure(message: string, status = 400) {
   return new Response(message, { status, headers: NO_STORE });
 }
 
-function consentPage(query: URLSearchParams) {
+function consentPage(query: URLSearchParams, callbackOrigin: string) {
   // URLSearchParams encodes quotes and tags. Escape its parameter separators for HTML.
   const value = query.toString().replaceAll("&", "&amp;");
   return new Response(`<!doctype html>
@@ -36,8 +36,8 @@ function consentPage(query: URLSearchParams) {
     headers: {
       ...NO_STORE,
       "Content-Type": "text/html; charset=utf-8",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${callbackOrigin}; frame-ancestors 'none'; base-uri 'none'`,
+      "Referrer-Policy": "same-origin",
       "X-Content-Type-Options": "nosniff",
     },
   });
@@ -57,7 +57,7 @@ export async function GET(request: Request) {
   }
   const owner = await findMcpOwner(config);
   if (owner?.id !== session.id) return failure("Sign in with the BillFlow account authorized for this connection.", 403);
-  return consentPage(query);
+  return consentPage(query, new URL(config.redirectUri).origin);
 }
 
 export async function POST(request: Request) {

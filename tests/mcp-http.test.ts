@@ -74,7 +74,12 @@ it("advertises OAuth discovery without exposing MCP tools and enforces owner con
   vi.mocked(getSession).mockResolvedValue({ id: "another-user", email: "different@example.invalid", name: "Someone else" });
   expect((await authorize(consentForm())).status).toBe(403);
   vi.mocked(getSession).mockResolvedValue({ id: ownerId, email, name: "OAuth test owner" });
+  const consentPage = await consent(new Request(`${origin}/mcp/oauth/authorize?${query}`));
+  expect(consentPage.status).toBe(200);
+  expect(consentPage.headers.get("Referrer-Policy")).toBe("same-origin");
+  expect(consentPage.headers.get("Content-Security-Policy")?.split("; ")).toContain("form-action 'self' https://chatgpt.com");
   expect((await authorize(consentForm("approve", "https://unrelated.example"))).status).toBe(403);
+  expect((await authorize(consentForm("approve", "null"))).status).toBe(403);
   const denied = new URL((await authorize(consentForm("deny"))).headers.get("Location")!);
   expect(denied.searchParams.get("iss")).toBe(origin);
   expect(denied.searchParams.get("error")).toBe("access_denied");
