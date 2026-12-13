@@ -3,7 +3,7 @@
 A custom, private, single-user business management web application built for freelance and company operations. Built with Next.js App Router, TypeScript, Tailwind CSS, Prisma ORM, and Better Auth.
 
 **Strict Privacy & Self-Contained Architecture:**
-- **Zero External Services**: Absolutely no cloud databases, no Supabase, no external headless browsers, and no third-party APIs.
+- **Self-contained core app**: The web application runs with local storage and SQLite. ChatGPT can connect through the VPS over HTTPS or through Secure MCP Tunnel.
 - **In-Project Database**: Protected local SQLite database (`prisma/billflow.db`).
 - **In-Project Authentication**: `better-auth` backed by the local database with bcrypt password hashing and persistent signed HTTP-only cookies.
 - **In-Project Document Vault**: Local protected file storage (`storage/`) with MIME type whitelist, file size restrictions, and session authentication for streaming.
@@ -121,3 +121,36 @@ Run the full Vitest test suite covering financial precision, contract renewals, 
 ```bash
 npm test
 ```
+
+## Read BillFlow in ChatGPT
+
+The BillFlow MCP server provides read-only access to contract terms, invoice line items and balances, and files in the vault categorized as **Contract**, **Signed Contract**, **Invoice**, or **Tax Document**. It provides source links back to BillFlow. PDF, Word, text, and CSV files are read locally. Scanned PDFs and PNG, JPEG, or WebP images use on-device OCR with English and French language data. OCR output can contain recognition errors. For longer documents, a fetch result includes a continuation ID for ChatGPT to retrieve the remaining text.
+
+### Connect directly to a VPS
+
+1. Deploy the updated BillFlow project to its existing HTTPS site. Install dependencies from `package-lock.json`, run `npm run db:generate` and `npm run build`, then restart the BillFlow process. Use Node.js 22.13 or newer. The OAuth flow uses the existing SQLite schema.
+2. Set `BILLFLOW_MCP_BASE_URL` to the HTTPS origin, such as `https://billing.example.com`, and `BILLFLOW_MCP_OWNER_EMAIL` to the existing BillFlow sign-in email that can approve ChatGPT. Set `BILLFLOW_MCP_CLIENT_SECRET` to the output of the following command and keep that value private. Use a unique `BETTER_AUTH_SECRET` for BillFlow sessions. The `/mcp` route is disabled until those settings are valid.
+
+   ```sh
+   node -p "require('node:crypto').randomBytes(32).toString('hex')"
+   ```
+
+3. If you have a reverse proxy, forward `/mcp` (including `/mcp/oauth/*`), `/.well-known/oauth-authorization-server`, and `/.well-known/oauth-protected-resource/mcp` to BillFlow. Keep the `Authorization` header and disable caching for these paths. A request to `/mcp` with no token should return `401` with a `WWW-Authenticate` header. The discovery paths should return JSON once enabled.
+4. In [ChatGPT Plugins](https://chatgpt.com/plugins), choose **Add custom MCP server**. Use **Server URL** with `https://billing.example.com/mcp` and choose **OAuth**. In the static client fields, enter client ID `billflow-chatgpt` and your `BILLFLOW_MCP_CLIENT_SECRET`. The default callback is `https://chatgpt.com/connector_platform_oauth_redirect`. If ChatGPT displays a callback specific to your plugin, set `BILLFLOW_MCP_REDIRECT_URI` to that exact URL and restart BillFlow.
+5. Connect, sign in to BillFlow as the configured owner, and approve **Allow read access**. Try asking ChatGPT to find a tax document and show the title and tax period with a source link. ChatGPT receives the records and text it requests. Keep the plugin private to the BillFlow owner.
+
+Remove `BILLFLOW_MCP_CLIENT_SECRET` and restart BillFlow to disable the HTTPS endpoint. Replace that secret and reconnect ChatGPT to invalidate existing OAuth credentials and issue new ones.
+
+### Connect through Secure MCP Tunnel
+
+1. On the machine running BillFlow with its real SQLite database and `storage/` directory, install the project's dependencies (including `tsx`) and run `npm run db:generate`. Use Node.js 22.13 or newer. From the BillFlow directory, `npm run --silent mcp` starts the MCP process for a local client. It uses BillFlow's `DATABASE_URL` from `.env`. Set `BILLFLOW_MCP_BASE_URL` in the same file if citation links should use a different address than `BETTER_AUTH_URL`.
+2. Follow the [Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) to create a tunnel associated with your intended ChatGPT workspace, install `tunnel-client` on the BillFlow machine, and configure its restricted runtime credential. Start `tunnel-client` **from the BillFlow directory** with the same tunnel ID and this stdio command:
+
+   ```text
+   tunnel-client run --control-plane.tunnel-id YOUR_TUNNEL_ID --mcp.command "node --env-file-if-exists=.env --import tsx scripts/mcp.ts"
+   ```
+
+3. In [ChatGPT Plugins](https://chatgpt.com/plugins), choose **Add custom MCP server**, select **Tunnel**, and choose the tunnel you created. Choose **No authentication** for this local stdio process, whose access is controlled by the private tunnel and ChatGPT permissions. Install the plugin privately for the BillFlow owner. This process has access to the listed categories across the single-user vault. Share the tunnel and plugin only with people authorized to read those records. ChatGPT receives records and extracted text it requests.
+4. Try `@BillFlow Find the latest tax document and show me the title and tax period with a source link.` For a signed contract, ask ChatGPT to open the attachment and quote the relevant clause with a citation.
+
+The stdio process opens no listening port. Keep the tunnel client running while you use the plugin. Stop it to suspend access.

@@ -16,7 +16,21 @@ export default function LoginPage() {
   const [isLoading, setIsLoading] = React.useState(false);
   async function submit(event: React.FormEvent) {
     event.preventDefault(); setError(null); setIsLoading(true);
-    try { const result = await loginAction({ email, password }); if (result.success) { router.push("/dashboard"); router.refresh(); } else setError(result.error || "Check your email and password."); }
+    try {
+      const result = await loginAction({ email, password });
+      if (!result.success) {
+        setError(result.error || "Check your email and password.");
+        return;
+      }
+      const current = new URL(window.location.href);
+      const next = current.searchParams.get("next");
+      if (next?.startsWith("/mcp/oauth/authorize?")) {
+        window.location.assign(next);
+        return;
+      }
+      router.push("/dashboard");
+      router.refresh();
+    }
     catch { setError("Could not sign in. Please try again."); }
     finally { setIsLoading(false); }
   }

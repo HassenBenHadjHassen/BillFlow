@@ -149,7 +149,7 @@ export function DocumentsClient({
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {filtered.map((doc) => (
-            <Card key={doc.id} className="hover:border-indigo-300 transition-all flex flex-col justify-between group">
+            <Card key={doc.id} id={`document-${doc.id}`} className="hover:border-indigo-300 transition-all flex flex-col justify-between group">
               <CardContent className="p-5">
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-3 min-w-0">
