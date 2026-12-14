@@ -41,6 +41,7 @@ async function handleMcp(request: Request) {
     await server.connect(transport);
     const response = await transport.handleRequest(request, { authInfo: {
       token: token.accessToken, clientId: token.client.id, scopes: token.scope ?? [], resource: new URL(config.resource),
+      extra: { ownerId: token.user.id },
     } });
     const headers = new Headers(response.headers);
     headers.set("Cache-Control", NO_STORE["Cache-Control"]);

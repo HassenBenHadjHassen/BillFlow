@@ -146,14 +146,17 @@ export class ClientService {
     });
   }
 
-  static async updateClient(id: string, data: Partial<ClientInput>) {
-    return db.client.update({
+  static async updateClient(id: string, data: Partial<ClientInput>, transaction: Pick<typeof db, "client"> = db) {
+    const country = data.phone != null && data.country === undefined
+      ? (await transaction.client.findUniqueOrThrow({ where: { id }, select: { country: true } })).country
+      : data.country;
+    return transaction.client.update({
       where: { id },
       data: {
         ...(data.companyName && { companyName: data.companyName }),
         ...(data.contactName !== undefined && { contactName: data.contactName }),
         ...(data.email && { email: data.email }),
-        ...(data.phone !== undefined && { phone: normalizeBillingPhone(data.phone, data.country) ?? data.phone }),
+        ...(data.phone !== undefined && { phone: normalizeBillingPhone(data.phone, country) ?? data.phone }),
         ...(data.address !== undefined && { address: data.address }),
         ...(data.city !== undefined && { city: data.city }),
         ...(data.postalCode !== undefined && { postalCode: data.postalCode }),

@@ -3,17 +3,23 @@
 import { requireAuth } from "@/lib/auth";
 import { ClientSchema } from "@/schemas";
 import { ClientService } from "@/services/client.service";
+import { auditConfiguration } from "@/services/configuration-audit.service";
+import db from "@/lib/db";
 import { revalidatePath } from "next/cache";
 
 export async function createClientAction(formData: unknown) {
-  await requireAuth();
+  const user = await requireAuth();
   const parse = ClientSchema.safeParse(formData);
   if (!parse.success) {
     return { success: false, error: parse.error.errors[0]?.message || "Validation failed" };
   }
 
   try {
-    const client = await ClientService.createClient(parse.data);
+    const client = await db.$transaction(async (tx) => {
+      const saved = await ClientService.createClient(parse.data, tx);
+      await auditConfiguration(tx, { id: user.id, source: "dashboard" }, "create_client", saved.id, {}, parse.data);
+      return saved;
+    });
     revalidatePath("/clients");
     revalidatePath("/dashboard");
     return { success: true, client };
@@ -23,14 +29,20 @@ export async function createClientAction(formData: unknown) {
 }
 
 export async function updateClientAction(id: string, formData: unknown) {
-  await requireAuth();
+  const user = await requireAuth();
   const parse = ClientSchema.safeParse(formData);
   if (!parse.success) {
     return { success: false, error: parse.error.errors[0]?.message || "Validation failed" };
   }
 
   try {
-    const client = await ClientService.updateClient(id, parse.data);
+    const client = await db.$transaction(async (tx) => {
+      const before = await tx.client.findUniqueOrThrow({ where: { id } });
+      const saved = await ClientService.updateClient(id, parse.data, tx);
+      const changed = Object.fromEntries(Object.keys(parse.data).map((field) => [field, saved[field as keyof typeof saved]]));
+      await auditConfiguration(tx, { id: user.id, source: "dashboard" }, "update_client", id, before, changed);
+      return saved;
+    });
     revalidatePath(`/clients/${id}`);
     revalidatePath("/clients");
     return { success: true, client };

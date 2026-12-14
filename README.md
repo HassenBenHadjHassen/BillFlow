@@ -122,7 +122,7 @@ Run the full Vitest test suite covering financial precision, contract renewals, 
 npm test
 ```
 
-## Read BillFlow in ChatGPT
+## Use BillFlow in ChatGPT
 
 The BillFlow MCP server can read client records, contracts, invoices, quotes, and selected vault files. It provides source links back to BillFlow. PDF, Word, text, and CSV files are read locally. Scanned PDFs and PNG, JPEG, or WebP images use on-device OCR with English and French language data. OCR output can contain recognition errors. For longer documents, a fetch result includes a continuation ID for ChatGPT to retrieve the remaining text.
 
@@ -144,6 +144,8 @@ Remove `BILLFLOW_MCP_CLIENT_SECRET` and restart BillFlow to disable the HTTPS en
 With `billflow.read`, ChatGPT can use `list_clients` and `get_financial_summary` alongside search, document retrieval, and collections. The financial summary reports the period’s invoiced and collected amounts and the ending balances by currency, with dates in UTC. It excludes archived, cancelled, and draft invoices.
 
 The HTTPS connection can request `billflow.write` in addition to `billflow.read`. Refresh the connector’s tools in ChatGPT after deployment and grant the write permission when prompted. `create_invoice` saves a draft with its PDF. `update_invoice` edits a draft and replaces its PDF. `create_quote` stores a quotation PDF in the client’s vault. `create_client`, `record_payment`, and `upload_document` create BillFlow records. For `upload_document`, attach the file in ChatGPT. BillFlow uses the OpenAI attachment link and applies its existing 25 MB file limit and format validation. Use the same request ID when retrying a write.
+
+For issuer, client, contract, rate and numbering administration, follow the [MCP configuration guide](docs/mcp-configuration.md). It covers owner authorization, required previews, partial updates, and the additive configuration audit migration. `create_client` requires `confirmed: true` after the owner reviews the proposed client details.
 
 Set `BILLFLOW_SMTP_HOST`, `BILLFLOW_SMTP_PORT`, and `BILLFLOW_SMTP_FROM` for `send_invoice`. Add `BILLFLOW_SMTP_USER` and `BILLFLOW_SMTP_PASSWORD` when the SMTP server requires credentials. Port 465 uses direct TLS. Other ports require STARTTLS. The tool attaches the issued PDF, emails the confirmed billing address from the client record, and marks the invoice as sent after SMTP acceptance. It creates one delivery record per invoice to prevent duplicate sends. Check the SMTP logs if delivery is uncertain.
 

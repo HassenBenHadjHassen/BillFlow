@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import db from "@/lib/db";
 import { getSession } from "@/lib/auth";
 import { GET as issuerMetadata } from "@/app/.well-known/oauth-authorization-server/route";
@@ -9,6 +9,7 @@ import { GET as consent, POST as authorize } from "@/app/mcp/oauth/authorize/rou
 import { POST as token } from "@/app/mcp/oauth/token/route";
 import { CHATGPT_CALLBACK, MCP_CLIENT_ID, MCP_SCOPE, MCP_SCOPES, MCP_WRITE_SCOPE } from "@/lib/mcp/http-config";
 import { operationId } from "@/lib/mcp/mutations";
+import { validSiren, validSiret } from "@/lib/invoice-compliance";
 import { StorageService } from "@/services/storage.service";
 
 vi.mock("@/lib/auth", () => ({ getSession: vi.fn() }));
@@ -59,11 +60,140 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (ownerId) {
+    await db.configurationAudit.deleteMany({ where: { actorId: ownerId } });
     await db.verification.deleteMany({ where: { identifier: { startsWith: "billflow:mcp:" }, value: { contains: ownerId } } });
     await db.user.delete({ where: { id: ownerId } });
   }
   vi.unstubAllEnvs();
   await db.$disconnect();
+});
+
+it("previews and audits configuration changes, applies defaults, and preserves issued records", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-15T12:00:00Z"));
+  const permissions = new URLSearchParams(query);
+  permissions.set("scope", `${MCP_SCOPE} ${MCP_WRITE_SCOPE}`);
+  vi.mocked(getSession).mockResolvedValue({ id: ownerId, email, name: "OAuth test owner" });
+  const approval = await authorize(form("/mcp/oauth/authorize", { decision: "approve", query: permissions.toString() }, { Origin: origin }));
+  const code = new URL(approval.headers.get("Location")!).searchParams.get("code")!;
+  const exchange = await token(form("/mcp/oauth/token", { grant_type: "authorization_code", client_id: MCP_CLIENT_ID,
+    client_secret: secret, code, redirect_uri: CHATGPT_CALLBACK, code_verifier: verifier, resource }));
+  expect(exchange.status).toBe(200);
+  const { access_token: access } = await exchange.json();
+  async function call(name: string, args: Record<string, unknown> = {}, error?: RegExp) {
+    const response = await mcp(rpc("tools/call", access, { name, arguments: args }));
+    expect(response.status).toBe(200);
+    const { result } = await response.json();
+    if (error) {
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toMatch(error);
+      return;
+    }
+    expect(result.isError, result.content?.[0]?.text).toBeFalsy();
+    return result.structuredContent;
+  }
+  const suffix = randomBytes(4).toString("hex");
+  const evidence = "Verified signed synthetic terms and official fixture source.";
+  const preview = (action: string, args: Record<string, unknown>) => call("check_configuration_readiness", { proposal: { action, ...args } });
+  const request = (name: string) => `configuration-${suffix}-${name}`;
+  const approve = async (action: string, args: Record<string, unknown>, requestName = action) => {
+    const { previewToken } = await preview(action, args);
+    return call(action, { ...args, previewToken, confirmed: true, requestId: request(requestName) });
+  };
+  const identifier = (base: string, validate: (value: string) => boolean) =>
+    Array.from({ length: 10 }, (_, digit) => base + digit).find(validate)!;
+  const siren = identifier(String(parseInt(suffix, 16)).slice(-8).padStart(8, "1"), validSiren);
+  const siret = identifier(siren + "0001", validSiret);
+  const profile = { legalName: `Config example ${suffix}`, legalForm: "EI", country: "France", city: "Paris", postalCode: "75001",
+    address: "1 rue du test", siren, siret, sequencePrefix: `CFG-${suffix.toUpperCase()}`, defaultCurrency: "EUR", defaultVatTreatment: "Franchise",
+    businessSize: "Micro", paymentMethod: "BankTransfer", earlyDiscount: "néant", iban: "FR0012345678900012345678901", bic: "TESTFRPP" };
+  const previousSettings = await db.companySettings.findFirst({ orderBy: { id: "asc" } });
+  const settings = previousSettings ?? await db.companySettings.create({ data: {} });
+  onTestFinished(async () => {
+    if (previousSettings) await db.companySettings.update({ where: { id: settings.id }, data: { defaultIssuerId: settings.defaultIssuerId } });
+    else await db.companySettings.delete({ where: { id: settings.id } });
+  });
+  const create = { profile, setAsFrenchDefault: true, evidence };
+  const proposed = await preview("create_invoice_issuer", create);
+  expect(JSON.stringify(proposed)).not.toContain(profile.iban);
+  expect(proposed.changes).toContainEqual({ field: "iban", before: null, after: "Ending in 8901" });
+  expect(await db.invoiceIssuer.findUnique({ where: { siren } })).toBeNull();
+  const createWrite = { ...create, previewToken: proposed.previewToken, requestId: request("issuer"), confirmed: true };
+  await call("create_invoice_issuer", { ...createWrite, confirmed: false }, /confirmed|true/i);
+  await call("create_invoice_issuer", { ...createWrite, profile: { ...profile, bic: "CHANGED1" } }, /review a new preview/i);
+  const { id: issuerId } = await call("create_invoice_issuer", createWrite);
+  expect(await call("create_invoice_issuer", createWrite)).toMatchObject({ id: issuerId });
+  expect(await db.configurationAudit.count({ where: { actorId: ownerId, entityId: issuerId, operation: "create_invoice_issuer" } })).toBe(1);
+  const summary = await call("get_invoice_issuer", { issuerId });
+  expect(summary.issuer).toMatchObject({ id: issuerId, siren, siret, isDefault: true, banking: { ibanEnding: "8901" } });
+  expect(JSON.stringify(summary)).not.toContain(profile.iban);
+  expect((await call("get_invoice_issuer", { issuerId, includeBanking: true })).issuer.banking).toMatchObject({ iban: profile.iban });
+
+  const issuerUpdate = { issuerId, changes: { phone: "+33 6 01 02 03 04" }, evidence };
+  const stale = await preview("update_invoice_issuer", issuerUpdate);
+  await approve("update_invoice_issuer", { issuerId, changes: { email: `${suffix}@example.invalid` }, evidence }, "contact");
+  await call("update_invoice_issuer", { ...issuerUpdate, previewToken: stale.previewToken, requestId: request("stale"), confirmed: true }, /review a new preview/i);
+  await call("check_configuration_readiness", { proposal: { action: "update_invoice_issuer", issuerId, changes: { country: "GB" }, evidence } }, /keep the issuer/i);
+
+  const client = await db.client.create({ data: { companyName: `Config client ${suffix}`, email: `client-${suffix}@example.invalid`,
+    address: "2 rue du test", city: "Paris", postalCode: "75002", country: "France" } });
+  const contract = await db.contract.create({ data: { clientId: client.id, contractNumber: `CFG-${suffix}`, title: "Support agreement",
+    amount: 500, startDate: new Date("2026-12-01") } });
+  await approve("update_client", { clientId: client.id, changes: { customerType: "Business", purchaseOrderRequired: true,
+    phone: "06 15 56 15 21" }, evidence });
+  expect((await call("get_client", { clientId: client.id })).client).toMatchObject({ email: client.email,
+    customerType: "Business", purchaseOrderRequired: true, phone: "+33 6 15 56 15 21" });
+  await call("check_configuration_readiness", { proposal: { action: "update_contract_invoice_terms", contractId: contract.id,
+    changes: { issuerId }, evidence } }, /RequiresReview/);
+  await approve("update_contract_invoice_terms", { contractId: contract.id, changes: { issuerId, paymentTerms: 7, purchaseOrder: "PO-FIXTURE",
+    paymentMethod: "DirectDebit", latePenaltyBasis: "StatutoryDefault" }, evidence });
+  expect((await call("get_contract_invoice_terms", { contractId: contract.id })).contract).toMatchObject({ issuerId, paymentTerms: 7,
+    purchaseOrder: "PO-FIXTURE", client: { purchaseOrderRequired: true }, issuer: { defaultVatTreatment: "Franchise" } });
+  expect((await call("check_configuration_readiness")).defaultIssuerId).toBe(issuerId);
+
+  const rates = { startsOn: "2038-07-01", ecbRate: 2, legalRate: 3, sourceUrl: "https://entreprendre.service-public.gouv.fr/vosdroits/F23211" };
+  await approve("create_payment_rate_period", { period: rates, evidence });
+  onTestFinished(async () => { await db.invoicePenaltyPeriod.delete({ where: { startsOn: new Date(rates.startsOn) } }); });
+  const rateUpdate = { startsOn: rates.startsOn, changes: { legalRate: 2.9 }, evidence };
+  const expired = await preview("update_payment_rate_period", rateUpdate);
+  vi.setSystemTime(new Date("2026-12-15T12:16:00Z"));
+  await call("update_payment_rate_period", { ...rateUpdate, previewToken: expired.previewToken,
+    requestId: request("expired"), confirmed: true }, /expired/i);
+  await approve("update_payment_rate_period", rateUpdate);
+  expect((await call("list_payment_rate_periods")).periods).toContainEqual({ ...rates, legalRate: 2.9, source: "configured" });
+
+  const historical = await db.invoice.create({ data: { clientId: client.id, invoiceNumber: `${profile.sequencePrefix}-000003`,
+    issueDate: new Date("2026-12-01"), dueDate: new Date("2026-12-08"), status: "Cancelled", total: 250 } });
+  const cutover = { issuerId, lastNumber: 3, lastIssueDate: "2026-12-01", reason: "Synthetic historical numbering register reviewed and approved." };
+  await call("preview_numbering_cutover", { ...cutover, lastNumber: 2 }, /at least 3/);
+  const cutoverPreview = await call("preview_numbering_cutover", cutover);
+  expect(cutoverPreview.series).toBe(profile.sequencePrefix);
+  const cutoverWrite = { ...cutover, previewToken: cutoverPreview.previewToken, confirmed: true, requestId: request("cutover") };
+  await call("approve_numbering_cutover", cutoverWrite);
+  await call("approve_numbering_cutover", { ...cutoverWrite, requestId: request("second-cutover") }, /already been approved/i);
+
+  const draft = await call("create_invoice", { clientId: client.id, contractId: contract.id, issueDate: "2026-12-15",
+    serviceDate: "2026-12-14", items: [{ description: "Support", quantity: 1, unitPrice: 500 }],
+    requestId: request("inherited-draft"), confirmed: true });
+  expect(await db.invoice.findUniqueOrThrow({ where: { id: draft.id } })).toMatchObject({ issuerId, dueDate: new Date("2026-12-22"),
+    vatTreatment: "Franchise", currency: "EUR", status: "Draft", taxAmount: 0 });
+  await call("issue_invoice", { invoiceId: draft.id, requestId: request("issue"), confirmed: true });
+  const issued = await db.invoice.findUniqueOrThrow({ where: { id: draft.id } });
+  expect(issued.invoiceNumber).toBe(`${profile.sequencePrefix}-000004`);
+  expect(JSON.parse(issued.legalSnapshot!).pdf).toMatchObject({ invoice: { purchaseOrder: "PO-FIXTURE", paymentMethod: "DirectDebit" } });
+  const document = await db.document.findFirstOrThrow({ where: { invoiceId: issued.id, isArchived: false } });
+  const originalPdf = await StorageService.getFileBuffer(document.storagePath);
+  await approve("update_invoice_issuer", { issuerId, changes: { bic: "NEWBICXX" }, evidence }, "banking");
+  expect(await db.invoice.findUniqueOrThrow({ where: { id: issued.id } })).toEqual(issued);
+  expect(await StorageService.getFileBuffer(document.storagePath)).toEqual(originalPdf);
+  expect(await db.invoice.findUniqueOrThrow({ where: { id: historical.id } })).toEqual(historical);
+  const audit = await db.configurationAudit.findMany({ where: { actorId: ownerId, source: "mcp" } });
+  expect(audit.map(({ operation }) => operation)).toEqual(expect.arrayContaining([
+    "create_invoice_issuer", "update_invoice_issuer", "update_client", "update_contract_invoice_terms",
+    "create_payment_rate_period", "update_payment_rate_period", "approve_numbering_cutover",
+  ]));
+  expect(JSON.stringify(audit)).not.toContain(profile.iban);
+  expect(JSON.stringify(audit)).not.toContain("NEWBICXX");
 });
 
 it("advertises OAuth discovery without exposing MCP tools and enforces owner consent", async () => {
@@ -121,19 +251,27 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
   expect(result.tools.map((tool: { name: string }) => tool.name)).toEqual([
     "search", "fetch", "billflow_collections", "list_clients", "get_financial_summary", "check_invoice_compliance",
     "list_invoice_issuers", "get_invoice_audit", "preview_invoice_correction", "get_invoice_correction_history",
+    "get_invoice_issuer", "get_client", "get_contract_invoice_terms", "list_payment_rate_periods", "preview_numbering_cutover", "check_configuration_readiness",
     "create_client", "create_invoice", "update_invoice", "regenerate_draft_invoice_pdf", "issue_invoice",
     "create_replacement_invoice", "create_credit_note", "create_quote", "record_payment", "send_invoice", "upload_document",
+    "create_invoice_issuer", "update_invoice_issuer", "update_client", "update_contract_invoice_terms",
+    "create_payment_rate_period", "update_payment_rate_period", "approve_numbering_cutover",
   ]);
   expect(result.tools[0]._meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE] }]);
+  const configurationWrites = new Set([
+    "create_invoice_issuer", "update_invoice_issuer", "update_client", "update_contract_invoice_terms",
+    "create_payment_rate_period", "update_payment_rate_period", "approve_numbering_cutover",
+  ]);
   const confirmations = new Set([
-    "create_invoice", "update_invoice", "regenerate_draft_invoice_pdf", "issue_invoice",
-    "create_replacement_invoice", "create_credit_note", "send_invoice",
+    "create_client", "create_invoice", "update_invoice", "regenerate_draft_invoice_pdf", "issue_invoice",
+    "create_replacement_invoice", "create_credit_note", "send_invoice", ...configurationWrites,
   ]);
   const writes = result.tools.filter((tool: { annotations: { readOnlyHint: boolean } }) => !tool.annotations.readOnlyHint);
-  expect(writes).toHaveLength(11);
+  expect(writes).toHaveLength(18);
   for (const { name, inputSchema, _meta } of writes) {
     expect(_meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE, MCP_WRITE_SCOPE] }]);
     expect(inputSchema.additionalProperties, name).toBe(false);
+    if (configurationWrites.has(name)) expect(inputSchema.required, name).toContain("previewToken");
     if (confirmations.has(name)) {
       expect(inputSchema.properties.confirmed, name).toMatchObject({ type: "boolean", const: true });
       expect(inputSchema.required, name).toContain("confirmed");
@@ -146,7 +284,7 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
   expect(creation.required).not.toContain("currency");
   expect(creation.properties).toHaveProperty("paymentMethod");
   const blocked = await mcp(rpc("tools/call", issued.access_token, { name: "create_client", arguments: {
-    requestId: "readonly-scope", companyName: "Read-only client", email: "readonly@example.invalid",
+    requestId: "readonly-scope", companyName: "Read-only client", email: "readonly@example.invalid", confirmed: true,
   } }));
   expect((await blocked.json()).result).toMatchObject({ isError: true, _meta: {
     "mcp/www_authenticate": [expect.stringContaining("insufficient_scope")],
@@ -157,6 +295,11 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
   expect((await correction.json()).result).toMatchObject({ isError: true, _meta: {
     "mcp/www_authenticate": [expect.stringContaining("insufficient_scope")],
   } });
+  const configDenied = await mcp(rpc("tools/call", issued.access_token, { name: "update_client", arguments: {
+    clientId: "fictional-id", changes: { customerType: "Business" }, evidence: "Reviewed synthetic billing records.",
+    requestId: "readonly-config", confirmed: true, previewToken: `1800000000000.${"0".repeat(64)}`,
+  } }));
+  expect((await configDenied.json()).result._meta["mcp/www_authenticate"][0]).toContain("insufficient_scope");
 
   const refresh = { grant_type: "refresh_token", refresh_token: issued.refresh_token, resource };
   const credentials = { Authorization: `Basic ${Buffer.from(`${MCP_CLIENT_ID}:${secret}`).toString("base64")}` };
@@ -203,7 +346,7 @@ it("creates records with write consent, replays writes safely, and reads the res
   const billingEmail = `billing-${suffix}@example.invalid`;
   const request = (tool: string) => `workflow-${suffix}-${tool}`;
   const client = await call("create_client", { requestId: request("create_client"), companyName: `MCP Client ${suffix}`, email: billingEmail,
-    customerType: "Business", address: "1 rue de l’exemple", postalCode: "75001", city: "Paris" });
+    customerType: "Business", address: "1 rue de l’exemple", postalCode: "75001", city: "Paris", confirmed: true });
   const issuer = await db.invoiceIssuer.create({ data: {
     legalName: "Example test issuer", legalForm: "EI", companyName: "Example test issuer", country: "France", businessSize: "Micro",
     address: "1 rue du test", postalCode: "75001", city: "Paris", siren: "732829320", siret: "73282932000074",

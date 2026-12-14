@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { z } from "zod";
 import db from "@/lib/db";
 import { calculateInvoiceTotals, calculateItemTotal, roundMoney } from "@/lib/financial";
@@ -21,6 +22,9 @@ import { InvoiceCorrectionService } from "@/services/invoice-correction.service"
 import { InvoiceIssuanceService } from "@/services/invoice-issuance.service";
 import { auditInvoiceVault } from "@/services/invoice-audit-db";
 import { filterAudit } from "@/services/invoice-audit.service";
+import { ConfigurationError } from "@/services/invoice-configuration.service";
+import { auditConfiguration } from "@/services/configuration-audit.service";
+import { registerConfigurationReads, registerConfigurationWrites } from "./configuration-tools";
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const requestId = z.string().trim().min(8).max(120).describe("A fresh unique ID for this action. Reuse it with the same details if retrying.");
@@ -181,12 +185,13 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
 
   // The local stdio server retains its read-only trust boundary.
   if (!oauthScopes) return;
+  registerConfigurationReads(server, base, oauthScopes);
   const scopes = [MCP_SCOPE, MCP_WRITE_SCOPE];
   const writeMeta = { securitySchemes: [{ type: "oauth2", scopes }] };
   const writeAnnotation = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
   function writeTool<S extends z.ZodRawShape>(name: string, description: string, schema: z.ZodObject<S>,
-    run: (input: z.output<z.ZodObject<S>>) => Promise<Record<string, unknown>>,
+    run: (input: z.output<z.ZodObject<S>>, auth: AuthInfo) => Promise<Record<string, unknown>>,
     options: { destructive?: boolean; external?: boolean; file?: boolean } = {}) {
     const inputSchema = schema.strict();
     server.registerTool(name, {
@@ -201,10 +206,11 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
         ] };
         return denied;
       }
-      try { return result(await run(inputSchema.parse(args))); }
+      try { return result(await run(inputSchema.parse(args), context.authInfo)); }
       catch (error) {
         if (error instanceof InvoiceComplianceError) return unavailable(error.message);
         if (error instanceof BillFlowActionError) return unavailable(error.message);
+        if (error instanceof ConfigurationError) return unavailable(error.message);
         if (error instanceof z.ZodError) return unavailable(error.issues.map((issue) => issue.message).join(" "));
         if (error instanceof Error && /^(Choose |An invoice |The invoice total |Upload rejected:|Invalid .* file:|File .*not supported|File type .*not supported)/.test(error.message)) return unavailable(error.message);
         return unavailable("BillFlow could not complete this action. Check the original record and reuse the same request ID if retrying.");
@@ -212,8 +218,10 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     });
   }
 
-  writeTool("create_client", "Register a client in BillFlow. Confirm the company and billing email with the user before invoking this tool.",
-    ClientSchema.extend({ requestId }), async ({ requestId, ...input }) => {
+  writeTool("create_client", "Register a client in BillFlow after explicit approval of the company and billing details.",
+    ClientSchema.extend({ requestId, confirmed: confirmation }), async ({ requestId, confirmed: _confirmed, ...input }, auth) => {
+      const ownerId = auth.extra?.ownerId;
+      if (typeof ownerId !== "string" || !ownerId) throw new ConfigurationError("A BillFlow owner connection is required.");
       const client = await runMutation("create_client", requestId, input, async ({ tx }) => {
         const email = input.email.trim().toLowerCase();
         const companyName = input.companyName.trim();
@@ -221,6 +229,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
         const duplicates = await tx.client.findMany({ where: { companyName: { equals: companyName } }, select: { email: true } });
         if (duplicates.some((existing) => existing.email.toLowerCase() === email)) throw new BillFlowActionError("A client with that company name and email already exists.");
         const created = await ClientService.createClient({ ...input, email, companyName }, tx);
+        await auditConfiguration(tx, { id: ownerId, source: "mcp" }, "create_client", created.id, {}, input);
         return { id: created.id, companyName: created.companyName, email: created.email };
       });
       return { ...client, url: url(base, "client", client.id) };
@@ -332,6 +341,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
         await uploadDocument(requestId, identity, file, input);
       return { ...saved, id: `document:${saved.id}`, url: url(base, "document", saved.id) };
     }, { external: true, file: true });
+  registerConfigurationWrites(writeTool, requestId, confirmation);
 }
 
 async function uploadDocument(request: string, identity: unknown, file: z.infer<typeof chatGptFile>, input: {

@@ -217,7 +217,7 @@ export type CompanySettingsInput = z.infer<typeof CompanySettingsSchema>;
 
 const legalText = z.string().trim().max(500).optional().nullable();
 
-export const IssuerSchema = z.object({
+export const IssuerFields = z.object({
   legalName: z.string().trim().min(2).max(200),
   legalForm: z.string().trim().min(2).max(80),
   companyName: z.string().trim().max(200).optional(),
@@ -243,7 +243,9 @@ export const IssuerSchema = z.object({
   earlyDiscount: legalText,
   latePenaltyRate: z.number().finite().min(0).max(100).optional().nullable(),
   sequencePrefix: z.string().trim().regex(/^[A-Z][A-Z0-9-]{0,20}$/),
-}).superRefine((data, ctx) => {
+});
+
+export const IssuerSchema = IssuerFields.superRefine((data, ctx) => {
   if (!isFrench(data.country)) return;
   const siren = registrationDigits(data.siren);
   const siret = registrationDigits(data.siret);
@@ -259,6 +261,18 @@ export const PenaltyPeriodSchema = z.object({
   legalRate: z.number().finite().min(0).max(100),
   sourceUrl: z.string().url().refine((value) => {
     const url = URL.canParse(value) ? new URL(value) : null;
-    return url?.protocol === "https:" && /(^|\.)(gouv\.fr|europa\.eu)$/.test(url.hostname);
+    return url?.protocol === "https:" && !url.username && !url.password && /(^|\.)(gouv\.fr|europa\.eu)$/.test(url.hostname);
   }, "Enter an official source URL."),
 });
+
+export const ContractInvoiceTermsFields = ContractSchema.pick({
+  issuerId: true, currency: true, vatTreatment: true, invoiceTaxRate: true, paymentTerms: true,
+  paymentMethod: true, earlyDiscount: true, latePenaltyRate: true, latePenaltyBasis: true,
+  purchaseOrder: true, purchaseOrderRequired: true,
+}).extend({ paymentTerms: z.number().int().min(0) }).partial().strict();
+
+export const NumberingCutoverFields = z.object({
+  lastNumber: z.number().int().min(0).max(2_000_000_000),
+  lastIssueDate: invoiceDate.nullable(),
+  reason: z.string().trim().min(15).max(2000),
+}).strict();

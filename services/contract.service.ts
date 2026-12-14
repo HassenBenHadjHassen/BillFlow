@@ -1,4 +1,5 @@
 import db from "@/lib/db";
+import type { Prisma } from "@prisma/client";
 import { revenueInvoices } from "@/lib/invoice-accounting";
 import { ContractInput, RenewContractInput } from "@/schemas";
 import { roundMoney } from "@/lib/financial";
@@ -297,8 +298,8 @@ export class ContractService {
     return uploaded.fileUrl;
   }
 
-  static async updateContract(id: string, data: Partial<ContractInput>, review?: { reviewerId: string; confirmed: boolean; evidence: string }) {
-    return db.$transaction(async (tx) => {
+  static async updateContract(id: string, data: Partial<ContractInput>, review?: { reviewerId: string; confirmed: boolean; evidence: string }, transaction?: Prisma.TransactionClient) {
+    const update = async (tx: Prisma.TransactionClient) => {
       const current = await tx.contract.findUniqueOrThrow({ where: { id } });
       const issuerChanged = data.issuerId !== undefined && current.issuerId !== data.issuerId;
       const latePenaltyBasis = issuerChanged && !current.issuerId && data.issuerId && !current.latePenaltyBasis && !data.latePenaltyBasis
@@ -348,7 +349,8 @@ export class ContractService {
           notes: data.notes,
         },
       });
-    });
+    };
+    return transaction ? update(transaction) : db.$transaction(update);
   }
 
   /**

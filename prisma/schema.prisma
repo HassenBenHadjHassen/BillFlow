@@ -74,6 +74,18 @@ model McpOperation {
   createdAt   DateTime @default(now())
 }
 
+model ConfigurationAudit {
+  id         String   @id @default(cuid())
+  actorId    String
+  source     String
+  operation  String
+  entityId   String
+  changes    String
+  createdAt  DateTime @default(now())
+
+  @@index([entityId, createdAt])
+}
+
 model Client {
   id          String     @id @default(cuid())
   companyName String

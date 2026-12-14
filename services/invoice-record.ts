@@ -68,7 +68,7 @@ export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, recor
     ...record,
     purchaseOrder,
     purchaseOrderRequired,
-    paymentMethod: record.paymentMethod ?? contract?.paymentMethod ?? issuer?.paymentMethod ?? (issuer?.iban ? "BankTransfer" : null),
+    paymentMethod: record.paymentMethod ?? contract?.paymentMethod ?? issuer?.paymentMethod ?? null,
     earlyDiscount: record.earlyDiscount ?? contract?.earlyDiscount,
     latePenaltyRate: record.latePenaltyRate ?? contract?.latePenaltyRate,
     latePenaltyBasis: contractRateConflict || (contract && !contract.issuerId && !contract.latePenaltyBasis)

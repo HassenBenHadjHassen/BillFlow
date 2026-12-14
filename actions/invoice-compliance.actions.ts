@@ -4,11 +4,11 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth";
 import db from "@/lib/db";
-import { dateKey, frenchDate, isFrench, registrationDigits, validSiren, validSiret } from "@/lib/invoice-compliance";
-import { InvoiceFields, IssuerSchema, PenaltyPeriodSchema, invoiceDate } from "@/schemas";
+import { InvoiceFields, IssuerSchema, NumberingCutoverFields, PenaltyPeriodSchema } from "@/schemas";
 import { InvoiceCorrectionService } from "@/services/invoice-correction.service";
 import { InvoiceService } from "@/services/invoice.service";
 import { applyIssuerMigration, previewIssuerMigration } from "@/services/issuer-configuration.service";
+import { applyConfiguration, setFrenchDefault } from "@/services/invoice-configuration.service";
 
 function failure(error: unknown) {
   return { success: false as const, error: error instanceof Error ? error.message : "The operation could not be completed." };
@@ -24,9 +24,9 @@ export async function previewLegacyIssuerAction(values: unknown) {
 }
 
 export async function applyLegacyIssuerAction(values: unknown, fingerprint: string, confirmed: boolean) {
-  await requireAuth();
+  const user = await requireAuth();
   try {
-    const result = await applyIssuerMigration(values, fingerprint, confirmed);
+    const result = await applyIssuerMigration(values, fingerprint, confirmed, { id: user.id, source: "dashboard" });
     revalidatePath("/settings");
     revalidatePath("/clients", "layout");
     revalidatePath("/invoices", "layout");
@@ -37,20 +37,9 @@ export async function applyLegacyIssuerAction(values: unknown, fingerprint: stri
 }
 
 export async function setDefaultIssuerAction(id: string | null) {
-  await requireAuth();
+  const user = await requireAuth();
   try {
-    await db.$transaction(async (tx) => {
-      const settings = await tx.companySettings.findFirst({ orderBy: { id: "asc" } });
-      if (!settings) throw new Error("Set up the business profile first.");
-      if (id) {
-        const issuer = await tx.invoiceIssuer.findUniqueOrThrow({ where: { id } });
-        if (!isFrench(issuer.country) || !validSiren(issuer.siren) || !validSiret(issuer.siret) ||
-            !registrationDigits(issuer.siret).startsWith(registrationDigits(issuer.siren))) {
-          throw new Error("Choose a verified French issuer with a SIREN and SIRET.");
-        }
-      }
-      await tx.companySettings.update({ where: { id: settings.id }, data: { defaultIssuerId: id } });
-    });
+    await db.$transaction((tx) => setFrenchDefault(tx, id, { id: user.id, source: "dashboard" }));
     revalidatePath("/settings");
     revalidatePath("/invoices/new");
     return { success: true as const };
@@ -60,24 +49,13 @@ export async function setDefaultIssuerAction(id: string | null) {
 }
 
 export async function saveIssuerAction(id: string | null, values: unknown) {
-  await requireAuth();
+  const user = await requireAuth();
   try {
     const data = IssuerSchema.parse(values);
-    const normalized = {
-      ...data,
-      companyName: data.companyName || data.legalName,
-      siren: registrationDigits(data.siren) || null,
-      siret: registrationDigits(data.siret) || null,
-    };
-    const result = await db.$transaction(async (tx) => {
-      if (!id) return tx.invoiceIssuer.create({ data: normalized, select: { id: true } });
-      const current = await tx.invoiceIssuer.findUniqueOrThrow({ where: { id } });
-      if ((current.siren && normalized.siren !== current.siren) || current.country !== normalized.country ||
-          (current.cutoverApprovedAt && current.sequencePrefix !== normalized.sequencePrefix)) {
-        throw new Error("Keep the issuer's registration, country and approved sequence. Create a separate issuer for another business.");
-      }
-      return tx.invoiceIssuer.update({ where: { id }, data: normalized, select: { id: true } });
-    });
+    const evidence = "Dashboard issuer profile edit";
+    const result = await db.$transaction((tx) => applyConfiguration(tx,
+      id ? { action: "update_invoice_issuer", issuerId: id, changes: data, evidence }
+        : { action: "create_invoice_issuer", profile: data, evidence }, { id: user.id, source: "dashboard" }));
     revalidatePath("/settings");
     revalidatePath("/invoices");
     return { success: true as const, id: result.id };
@@ -86,38 +64,13 @@ export async function saveIssuerAction(id: string | null, values: unknown) {
   }
 }
 
-const cutoverSchema = z.object({
-  lastNumber: z.number().int().min(0).max(2_000_000_000),
-  lastIssueDate: invoiceDate.nullable(),
-  reason: z.string().trim().min(15).max(2000),
-  confirmed: z.literal(true),
-});
 
 export async function approveCutoverAction(id: string, values: unknown) {
   const user = await requireAuth();
   try {
-    const input = cutoverSchema.parse(values);
-    const lastDate = input.lastIssueDate && dateKey(input.lastIssueDate);
-    if ((lastDate && lastDate > frenchDate()) || (input.lastNumber > 0 && !lastDate)) {
-      throw new Error("Enter the last verified issue date for the selected sequence.");
-    }
-    await db.$transaction(async (tx) => {
-      const issuer = await tx.invoiceIssuer.findUniqueOrThrow({ where: { id } });
-      if (!issuer.siren || !isFrench(issuer.country)) throw new Error("Review the issuer profile before approving a French sequence.");
-      const existing = await tx.invoice.findFirst({
-        where: { invoiceNumber: { startsWith: issuer.sequencePrefix + "-" }, status: { not: "Draft" } },
-        orderBy: { issueDate: "desc" },
-      });
-      if (existing && (!lastDate || dateKey(existing.issueDate) > lastDate)) throw new Error("The register contains a later invoice using this prefix.");
-      const { count } = await tx.invoiceIssuer.updateMany({
-        where: { id, cutoverApprovedAt: null },
-        data: {
-          sequenceNumber: input.lastNumber, lastIssueDate: lastDate ? new Date(lastDate) : null,
-          cutoverApprovedAt: new Date(), cutoverReason: `${user.id} · ${input.reason}`,
-        },
-      });
-      if (!count) throw new Error("This issuer's sequence has already been approved.");
-    });
+    const { confirmed: _confirmed, ...input } = NumberingCutoverFields.extend({ confirmed: z.literal(true) }).parse(values);
+    await db.$transaction((tx) => applyConfiguration(tx, { action: "approve_numbering_cutover", issuerId: id, ...input },
+      { id: user.id, source: "dashboard" }));
     revalidatePath("/settings");
     return { success: true as const };
   } catch (error) {
@@ -126,10 +79,11 @@ export async function approveCutoverAction(id: string, values: unknown) {
 }
 
 export async function savePenaltyPeriodAction(values: unknown) {
-  await requireAuth();
+  const user = await requireAuth();
   try {
     const input = PenaltyPeriodSchema.parse(values);
-    await db.invoicePenaltyPeriod.create({ data: { ...input, startsOn: new Date(input.startsOn) } });
+    await db.$transaction((tx) => applyConfiguration(tx, { action: "create_payment_rate_period", period: input, evidence: input.sourceUrl },
+      { id: user.id, source: "dashboard" }));
     revalidatePath("/settings");
     return { success: true as const };
   } catch (error) {

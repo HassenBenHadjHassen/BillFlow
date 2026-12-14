@@ -1,8 +1,10 @@
 "use server";
 
 import { requireAuth } from "@/lib/auth";
-import { ContractSchema, RenewContractSchema } from "@/schemas";
+import { ContractInvoiceTermsFields, ContractSchema, RenewContractSchema } from "@/schemas";
 import { ContractService } from "@/services/contract.service";
+import { auditConfiguration } from "@/services/configuration-audit.service";
+import db from "@/lib/db";
 import { revalidatePath } from "next/cache";
 
 export async function createContractAction(formData: unknown) {
@@ -83,7 +85,13 @@ export async function updateContractAction(id: string, formData: unknown) {
       reviewerId: user.id, confirmed: reviewed.reviewConfirmed === true,
       evidence: typeof reviewed.reviewEvidence === "string" ? reviewed.reviewEvidence : "",
     };
-    const contract = await ContractService.updateContract(id, parse.data, review);
+    const contract = await db.$transaction(async (tx) => {
+      const before = await tx.contract.findUniqueOrThrow({ where: { id } });
+      const saved = await ContractService.updateContract(id, parse.data, review, tx);
+      const terms = Object.fromEntries(Object.keys(ContractInvoiceTermsFields.shape).map((field) => [field, saved[field as keyof typeof saved]]));
+      await auditConfiguration(tx, { id: user.id, source: "dashboard" }, "update_contract_invoice_terms", id, before, terms);
+      return saved;
+    });
     revalidatePath(`/contracts/${id}`);
     revalidatePath("/contracts");
     revalidatePath("/dashboard");

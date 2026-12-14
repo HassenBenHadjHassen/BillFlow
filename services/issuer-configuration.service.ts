@@ -5,6 +5,7 @@ import db from "@/lib/db";
 import { isFrench, isIndividualIssuer, normalizeBillingPhone, registrationDigits, validSiren, validSiret, vatId } from "@/lib/invoice-compliance";
 import { IssuerSchema } from "@/schemas";
 import { invoiceTransaction } from "./invoice-record";
+import { auditConfiguration, type ConfigurationActor } from "./configuration-audit.service";
 
 export const IssuerMigrationInput = z.object({
   legacySettingsId: z.number().int().positive(),
@@ -139,7 +140,7 @@ export async function previewIssuerMigration(values: unknown) {
   return { audit, blockers, fingerprint, details, existingIssuerId: existing?.id ?? null };
 }
 
-export async function applyIssuerMigration(values: unknown, fingerprint: string, confirmed: boolean) {
+export async function applyIssuerMigration(values: unknown, fingerprint: string, confirmed: boolean, actor?: ConfigurationActor) {
   if (!confirmed) throw new Error("Confirm the backup, issuer identity and proposed client changes before importing.");
   const input = IssuerMigrationInput.parse(values);
   return invoiceTransaction(async ({ tx }) => {
@@ -151,9 +152,16 @@ export async function applyIssuerMigration(values: unknown, fingerprint: string,
       : await tx.invoiceIssuer.create({ data: plan.source });
     if (plan.settings.defaultIssuerId !== issuer.id) {
       await tx.companySettings.update({ where: { id: plan.settings.id }, data: { defaultIssuerId: issuer.id } });
+      if (actor) await auditConfiguration(tx, actor, "set_french_default", String(plan.settings.id),
+        { defaultIssuerId: plan.settings.defaultIssuerId }, { defaultIssuerId: issuer.id });
     }
+    if (actor) await auditConfiguration(tx, actor, "import_legacy_issuer", issuer.id, plan.existing ?? {},
+      plan.existing ? plan.changes : plan.source);
     for (const client of plan.audit) {
-      if (Object.keys(client.changes).length) await tx.client.update({ where: { id: client.id }, data: client.changes });
+      if (Object.keys(client.changes).length) {
+        await tx.client.update({ where: { id: client.id }, data: client.changes });
+        if (actor) await auditConfiguration(tx, actor, "update_client_from_legacy", client.id, {}, client.changes);
+      }
     }
     return { issuerId: issuer.id, updatedClients: plan.audit.filter(({ changes }) => Object.keys(changes).length).length };
   });
