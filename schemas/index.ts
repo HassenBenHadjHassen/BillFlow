@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { getInvoiceLogo } from "@/lib/invoice";
-import { isFrench, registrationDigits, validSiren, validSiret, VAT_TREATMENTS } from "@/lib/invoice-compliance";
+import { CONTRACT_PENALTY_BASES, INVOICE_PAYMENT_METHODS, isFrench, registrationDigits, validSiren, validSiret, VAT_TREATMENTS } from "@/lib/invoice-compliance";
 
 export const LoginSchema = z.object({
   email: z.string().email("Please enter a valid email address"),
@@ -37,6 +37,7 @@ export const ClientSchema = z.object({
   siret: z.string().optional().nullable(),
   siren: z.string().optional().nullable(),
   customerType: z.enum(["Business", "Consumer", "Public"]).optional().nullable(),
+  purchaseOrderRequired: z.boolean().optional().nullable(),
   billingAddress: z.string().max(500).optional().nullable(),
   notes: z.string().optional().nullable(),
 });
@@ -59,7 +60,10 @@ export const ContractSchema = z.object({
   invoiceTaxRate: z.number().finite().min(0).max(100).optional().nullable(),
   earlyDiscount: z.string().max(1000).optional().nullable(),
   latePenaltyRate: z.number().finite().min(0).max(100).optional().nullable(),
+  latePenaltyBasis: z.enum(CONTRACT_PENALTY_BASES).optional().nullable(),
+  paymentMethod: z.enum(INVOICE_PAYMENT_METHODS).optional().nullable(),
   purchaseOrder: z.string().max(120).optional().nullable(),
+  purchaseOrderRequired: z.boolean().optional().nullable(),
   status: z.enum(["Draft", "Active", "ExpiringSoon", "Expired", "Terminated"]).default("Active"),
   signedDate: z.string().optional().nullable(),
   notes: z.string().optional().nullable(),
@@ -124,8 +128,8 @@ export const InvoiceFields = z.object({
   contractId: z.string().optional().nullable(),
   invoiceNumber: z.string().trim().min(1, "Invoice number is required").max(100).optional(),
   issueDate: invoiceDate,
-  dueDate: invoiceDate,
-  currency: z.string().regex(/^[A-Z]{3}$/, "Choose a valid currency").default("EUR"),
+  dueDate: invoiceDate.optional(),
+  currency: z.string().regex(/^[A-Z]{3}$/, "Choose a valid currency").optional(),
   notes: z.string().max(5000).optional().nullable(),
   billingPeriodStart: invoiceDate.optional().nullable(),
   billingPeriodEnd: invoiceDate.optional().nullable(),
@@ -137,6 +141,7 @@ export const InvoiceFields = z.object({
   advancePaymentDate: invoiceDate.optional().nullable(),
   purchaseOrder: z.string().trim().max(120).optional().nullable(),
   purchaseOrderRequired: z.boolean().optional().nullable(),
+  paymentMethod: z.enum(INVOICE_PAYMENT_METHODS).optional().nullable(),
   operationType: z.enum(["Services", "Goods", "Mixed"]).optional().nullable(),
   deliveryAddress: z.string().trim().max(500).optional().nullable(),
   vatOnDebits: z.boolean().optional().nullable(),
@@ -146,10 +151,11 @@ export const InvoiceFields = z.object({
     description: z.string().trim().max(2000).default(""),
     quantity: z.coerce.number().finite().min(0).default(0),
     unitPrice: z.coerce.number().finite().min(0).default(0),
+    taxRate: InvoiceItemSchema.shape.taxRate.removeDefault().optional(),
   })).max(100),
 });
 
-export const InvoiceSchema = InvoiceFields.refine(({ issueDate, dueDate }) => new Date(dueDate) >= new Date(issueDate), {
+export const InvoiceSchema = InvoiceFields.refine(({ issueDate, dueDate }) => !dueDate || new Date(dueDate) >= new Date(issueDate), {
   message: "Due date must be on or after the issue date",
   path: ["dueDate"],
 }).refine(({ billingPeriodStart, billingPeriodEnd }) => (
@@ -231,6 +237,9 @@ export const IssuerSchema = z.object({
   bankName: legalText,
   iban: legalText,
   bic: legalText,
+  defaultVatTreatment: z.enum(VAT_TREATMENTS).optional().nullable(),
+  defaultCurrency: z.string().regex(/^[A-Z]{3}$/).optional().nullable(),
+  paymentMethod: z.enum(INVOICE_PAYMENT_METHODS).optional().nullable(),
   earlyDiscount: legalText,
   latePenaltyRate: z.number().finite().min(0).max(100).optional().nullable(),
   sequencePrefix: z.string().trim().regex(/^[A-Z][A-Z0-9-]{0,20}$/),

@@ -7,7 +7,7 @@ export class SettingsService {
    * Retrieves company settings or initializes default settings
    */
   static async getCompanySettings() {
-    let settings = await db.companySettings.findFirst();
+    let settings = await db.companySettings.findFirst({ orderBy: { id: "asc" } });
 
     if (!settings) {
       settings = await db.companySettings.create({

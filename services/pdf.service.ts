@@ -24,9 +24,11 @@ export interface InvoicePdfData {
     billingPeriodEnd?: Date | null;
     showUnitPrice?: boolean;
     vatNotice?: string | null;
+    vatTreatment?: string | null;
     serviceDate?: Date | null;
     advancePaymentDate?: Date | null;
     purchaseOrder?: string | null;
+    paymentMethod?: string | null;
     operationType?: string | null;
     deliveryAddress?: string | null;
     kind?: string;

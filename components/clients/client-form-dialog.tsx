@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { createClientAction, updateClientAction } from "@/actions/client.actions";
 import { useToast } from "@/components/ui/toast";
 import { ClientDTO } from "@/types";
+import { PurchaseOrderSelect } from "@/components/invoices/invoice-term-fields";
 
 interface ClientFormDialogProps {
   open: boolean;
@@ -33,6 +34,7 @@ export function ClientFormDialog({ open, onOpenChange, client }: ClientFormDialo
   const [siret, setSiret] = React.useState("");
   const [siren, setSiren] = React.useState("");
   const [customerType, setCustomerType] = React.useState<"Business" | "Consumer" | "Public" | "">("");
+  const [purchaseOrderRequired, setPurchaseOrderRequired] = React.useState<boolean | null>(null);
   const [billingAddress, setBillingAddress] = React.useState("");
   const [notes, setNotes] = React.useState("");
 
@@ -50,6 +52,7 @@ export function ClientFormDialog({ open, onOpenChange, client }: ClientFormDialo
       setSiret(client.siret || "");
       setSiren(client.siren || "");
       setCustomerType(client.customerType === "Business" || client.customerType === "Consumer" || client.customerType === "Public" ? client.customerType : "");
+      setPurchaseOrderRequired(client.purchaseOrderRequired ?? null);
       setBillingAddress(client.billingAddress || "");
       setNotes(client.notes || "");
     } else {
@@ -65,6 +68,7 @@ export function ClientFormDialog({ open, onOpenChange, client }: ClientFormDialo
       setSiret("");
       setSiren("");
       setCustomerType("");
+      setPurchaseOrderRequired(null);
       setBillingAddress("");
       setNotes("");
     }
@@ -89,6 +93,7 @@ export function ClientFormDialog({ open, onOpenChange, client }: ClientFormDialo
       siret: siret || null,
       siren: siren || null,
       customerType: customerType || null,
+      purchaseOrderRequired,
       billingAddress: billingAddress || null,
       notes: notes || null,
     };
@@ -222,6 +227,9 @@ export function ClientFormDialog({ open, onOpenChange, client }: ClientFormDialo
             </select>
           </div>
           <label className="bf-field">SIREN <Input value={siren} onChange={(event) => setSiren(event.target.value)} /></label>
+          <label className="bf-field">Purchase order applicability
+            <PurchaseOrderSelect value={purchaseOrderRequired} onChange={setPurchaseOrderRequired} />
+          </label>
           <label className="bf-field sm:col-span-2">Separate billing address <Input value={billingAddress} onChange={(event) => setBillingAddress(event.target.value)} /></label>
           <div className="space-y-1">
             <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">VAT Number</label>

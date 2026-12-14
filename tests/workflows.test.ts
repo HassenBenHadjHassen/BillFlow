@@ -20,7 +20,7 @@ describe("End-to-End Business Workflows", () => {
     const issuer = await db.invoiceIssuer.create({ data: {
       legalName: "Workflow test issuer", legalForm: "EI", companyName: "Workflow test issuer", country: "France", businessSize: "Micro",
       address: "2 rue du test", city: "Paris", postalCode: "75001", siret: "10000000900017", siren: "100000009",
-      earlyDiscount: "néant", sequencePrefix: "WORKFLOW", cutoverApprovedAt: new Date("2026-12-15"),
+      earlyDiscount: "néant", paymentMethod: "BankTransfer", sequencePrefix: "WORKFLOW", cutoverApprovedAt: new Date("2026-12-15"),
     } });
     issuerId = issuer.id;
     // Setup test environment

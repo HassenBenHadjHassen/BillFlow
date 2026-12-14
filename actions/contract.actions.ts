@@ -71,17 +71,24 @@ export async function attachContractDocumentAction(contractId: string, formData:
 }
 
 export async function updateContractAction(id: string, formData: unknown) {
-  await requireAuth();
+  const user = await requireAuth();
   const parse = ContractSchema.partial().safeParse(formData);
   if (!parse.success) {
     return { success: false, error: parse.error.errors[0]?.message || "Validation failed" };
   }
 
   try {
-    const contract = await ContractService.updateContract(id, parse.data);
+    const reviewed = typeof formData === "object" && formData !== null ? formData as Record<string, unknown> : {};
+    const review = {
+      reviewerId: user.id, confirmed: reviewed.reviewConfirmed === true,
+      evidence: typeof reviewed.reviewEvidence === "string" ? reviewed.reviewEvidence : "",
+    };
+    const contract = await ContractService.updateContract(id, parse.data, review);
     revalidatePath(`/contracts/${id}`);
     revalidatePath("/contracts");
     revalidatePath("/dashboard");
+    revalidatePath("/settings");
+    revalidatePath("/invoices", "layout");
     return { success: true, contract };
   } catch (err: unknown) {
     return { success: false, error: (err as Error).message };

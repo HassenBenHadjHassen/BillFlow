@@ -1,4 +1,4 @@
-import { InvoiceComplianceError, frenchDate, resolveVatTreatment } from "@/lib/invoice-compliance";
+import { InvoiceComplianceError, frenchDate } from "@/lib/invoice-compliance";
 import { invoiceInclude, invoiceTransaction, isDraft, persistInvoicePdf, prepareInvoiceDocument, type InvoiceRecord, type InvoiceTransaction } from "./invoice-record";
 
 export class InvoiceIssuanceService {
@@ -15,21 +15,17 @@ export class InvoiceIssuanceService {
   static async finalize(record: InvoiceRecord, context: InvoiceTransaction, correctionNotice?: string, now = new Date()) {
     const { tx } = context;
     const issueDate = frenchDate(now);
-    const proposed = {
-      ...record,
-      vatTreatment: resolveVatTreatment(record.vatTreatment, record.vatNotice),
-      operationType: record.operationType ?? (record.contractId ? "Services" : null),
-    };
-    const document = await prepareInvoiceDocument(tx, proposed, issueDate);
+    const document = await prepareInvoiceDocument(tx, record, issueDate);
     const blockers = document.findings.filter(({ severity }) => severity !== "Warning");
-    if (blockers.length || !record.issuerId) throw new InvoiceComplianceError(blockers);
+    const issuerId = document.issuerId;
+    if (blockers.length || !issuerId) throw new InvoiceComplianceError(blockers);
     const day = new Date(issueDate);
     const updated = await tx.invoiceIssuer.updateMany({
-      where: { id: record.issuerId, cutoverApprovedAt: { not: null }, OR: [{ lastIssueDate: null }, { lastIssueDate: { lte: day } }] },
+      where: { id: issuerId, cutoverApprovedAt: { not: null }, OR: [{ lastIssueDate: null }, { lastIssueDate: { lte: day } }] },
       data: { sequenceNumber: { increment: 1 }, lastIssueDate: day },
     });
     if (!updated.count) throw new Error("The issue date precedes the last invoice in this issuer's sequence.");
-    const { sequenceNumber, sequencePrefix } = await tx.invoiceIssuer.findUniqueOrThrow({ where: { id: record.issuerId } });
+    const { sequenceNumber, sequencePrefix } = await tx.invoiceIssuer.findUniqueOrThrow({ where: { id: issuerId } });
     const invoiceNumber = `${sequencePrefix}-${String(sequenceNumber).padStart(6, "0")}`;
     if (await tx.invoice.findUnique({ where: { invoiceNumber } })) {
       throw new Error("The next legal invoice number already exists. Review the numbering cutover.");
@@ -43,10 +39,10 @@ export class InvoiceIssuanceService {
       data: {
         status: "Issued", issuedAt: now, issueDate: day, invoiceNumber, sequenceNumber, showUnitPrice: true,
         draftReference: record.draftReference ?? record.invoiceNumber,
-        vatTreatment: proposed.vatTreatment, operationType: proposed.operationType,
+        issuerId, vatTreatment: document.vatTreatment, operationType: data.invoice.operationType,
         pdfUrl: pdf.fileUrl, pdfSha256: pdf.sha256,
         legalSnapshot: JSON.stringify({
-          version: 1, issuerId: record.issuerId, vatTreatment: proposed.vatTreatment, clientType: document.clientType,
+          version: 1, issuerId, vatTreatment: document.vatTreatment, clientType: document.clientType,
           payment: document.payment, pdf: data, pdfSha256: pdf.sha256,
         }),
       },

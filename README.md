@@ -145,7 +145,9 @@ With `billflow.read`, ChatGPT can use `list_clients` and `get_financial_summary`
 
 The HTTPS connection can request `billflow.write` in addition to `billflow.read`. Refresh the connector’s tools in ChatGPT after deployment and grant the write permission when prompted. `create_invoice` saves a draft with its PDF. `update_invoice` edits a draft and replaces its PDF. `create_quote` stores a quotation PDF in the client’s vault. `create_client`, `record_payment`, and `upload_document` create BillFlow records. For `upload_document`, attach the file in ChatGPT. BillFlow uses the OpenAI attachment link and applies its existing 25 MB file limit and format validation. Use the same request ID when retrying a write.
 
-Set `BILLFLOW_SMTP_HOST`, `BILLFLOW_SMTP_PORT`, and `BILLFLOW_SMTP_FROM` for `send_invoice`. Add `BILLFLOW_SMTP_USER` and `BILLFLOW_SMTP_PASSWORD` when the SMTP server requires credentials. Port 465 uses direct TLS. Other ports require STARTTLS. The tool attaches the invoice PDF, emails the confirmed billing address from the client record, and marks a draft as sent after SMTP acceptance. It creates one delivery record per invoice to prevent duplicate sends. Check the SMTP logs if delivery is uncertain.
+Set `BILLFLOW_SMTP_HOST`, `BILLFLOW_SMTP_PORT`, and `BILLFLOW_SMTP_FROM` for `send_invoice`. Add `BILLFLOW_SMTP_USER` and `BILLFLOW_SMTP_PASSWORD` when the SMTP server requires credentials. Port 465 uses direct TLS. Other ports require STARTTLS. The tool attaches the issued PDF, emails the confirmed billing address from the client record, and marks the invoice as sent after SMTP acceptance. It creates one delivery record per invoice to prevent duplicate sends. Check the SMTP logs if delivery is uncertain.
+
+After deploying input-schema changes, compare the live MCP tool catalog with this checkout and refresh tools in the existing ChatGPT BillFlow app. See the [issuer configuration rollout](docs/issuer-configuration.md) for the read-only verification command and steps.
 
 ### Connect through Secure MCP Tunnel
 

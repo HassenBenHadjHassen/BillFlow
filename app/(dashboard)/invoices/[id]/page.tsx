@@ -39,7 +39,7 @@ export default async function InvoiceDetailPage({
   const view = snapshot ? { ...invoice, client: { ...invoice.client, ...snapshot.client } } : invoice;
   return <div className="bf-page">
     <InvoiceDetailClient invoice={view} availableContracts={availableContracts} />
-    {draft && <DraftCompliancePanel invoice={invoice} issuers={issuers} findings={findings} />}
+    {draft && <DraftCompliancePanel key={invoice.updatedAt.toISOString()} invoice={invoice} issuers={issuers} findings={findings} />}
     {(canCorrect || history.length > 0) && <InvoiceCorrectionPanel invoiceId={id} drafts={candidates} history={history} canCorrect={canCorrect} />}
   </div>;
 }

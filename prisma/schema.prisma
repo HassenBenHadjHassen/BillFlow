@@ -84,7 +84,8 @@ model Client {
   city        String?
   postalCode  String?
   country     String?    @default("France")
-  customerType String?   // Business, Consumer
+  customerType String?   // Business, Consumer, Public
+  purchaseOrderRequired Boolean?
   siren       String?
   billingAddress String?
   vatNumber   String?
@@ -113,7 +114,11 @@ model Contract {
   invoiceTaxRate     Float?
   earlyDiscount      String?
   latePenaltyRate    Float?
+  latePenaltyBasis   String?
+  paymentMethod      String?
   purchaseOrder      String?
+  purchaseOrderRequired Boolean?
+  issuerApproval     String?
   title              String
   contractNumber     String            @unique
   description        String?
@@ -188,6 +193,7 @@ model Invoice {
   advancePaymentDate DateTime?
   purchaseOrder      String?
   purchaseOrderRequired Boolean?
+  paymentMethod      String?
   operationType      String?
   deliveryAddress    String?
   vatOnDebits        Boolean?
@@ -294,6 +300,8 @@ model Document {
 
 model CompanySettings {
   id                  Int      @id @default(1)
+  defaultIssuerId      String?
+  defaultIssuer        InvoiceIssuer? @relation(fields: [defaultIssuerId], references: [id], onDelete: SetNull)
   companyName         String   @default("My Business")
   logo                String?
   address             String?
@@ -315,6 +323,8 @@ model CompanySettings {
   invoicePrefix       String   @default("INV")
   invoiceNotes        String?  @default("Thank you for your business. Payment is due within 30 days.")
   updatedAt           DateTime @updatedAt
+
+  @@index([defaultIssuerId])
 }
 
 model InvoiceIssuer {
@@ -338,6 +348,9 @@ model InvoiceIssuer {
   bankName        String?
   iban            String?
   bic             String?
+  defaultVatTreatment String?
+  defaultCurrency String?
+  paymentMethod   String?
   businessSize    String?
   earlyDiscount   String?
   latePenaltyRate Float?
@@ -351,6 +364,7 @@ model InvoiceIssuer {
 
   contracts       Contract[]
   invoices        Invoice[]
+  defaultFor      CompanySettings[]
 }
 
 model InvoicePenaltyPeriod {

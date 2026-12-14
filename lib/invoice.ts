@@ -1,3 +1,5 @@
+import { INVOICE_PAYMENT_LABELS, isIndividualIssuer } from "./invoice-compliance";
+
 /** Legacy default for records with no explicit tax rate. */
 export const INVOICE_TAX_RATE = 0;
 
@@ -75,15 +77,17 @@ function invoiceAddress(party: InvoiceParty) {
 
 export function invoicePartyBlock(party?: InvoiceParty) {
   const contact = party?.contactName?.trim();
-  const company = party?.legalName ? [party.legalName, party.legalForm].filter(Boolean).join(" ") : party?.companyName;
+  const form = isIndividualIssuer(party?.legalForm) ? "EI" : party?.legalForm;
+  const company = party?.legalName ? [party.legalName, form].filter(Boolean).join(" ") : party?.companyName;
   const name = company || contact || "—";
   if (!party) return { name, details: [] };
-  const secondaryName = party.legalName && party.companyName !== party.legalName ? party.companyName : contact;
+  const normalize = (value?: string | null) => value?.normalize("NFD").replace(/\p{M}/gu, "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  const secondaryName = party.legalName && normalize(party.companyName) !== normalize(party.legalName) ? party.companyName : contact;
   const address = [invoiceAddress(party), party.country].filter(Boolean).join(", ");
   const details = [
-    secondaryName !== name ? secondaryName : null,
+    normalize(secondaryName) !== normalize(name) ? secondaryName : null,
     address,
-    party.billingAddress && "Adresse de facturation : " + party.billingAddress,
+    party.billingAddress && normalize(party.billingAddress) !== normalize(address) && "Adresse de facturation : " + party.billingAddress,
     party.email && "Email : " + party.email,
     party.phone && "Tél : " + party.phone,
     party.siren && "SIREN : " + party.siren,
@@ -104,6 +108,7 @@ export function invoiceBankDetails(company: InvoiceCompany): string[] {
 }
 
 export function invoiceFooter(company: InvoiceCompany): string {
+  if (company.legalName) return invoicePartyBlock(company).name;
   return [
     company.legalName ? [company.legalName, company.legalForm].filter(Boolean).join(" ") : company.companyName,
     company.siret && "SIRET " + company.siret,
@@ -125,6 +130,7 @@ export function invoiceBillingDetails(
     serviceDate?: string | Date | null;
     advancePaymentDate?: string | Date | null;
     purchaseOrder?: string | null;
+    paymentMethod?: string | null;
     operationType?: string | null;
     deliveryAddress?: string | null;
   },
@@ -135,7 +141,10 @@ export function invoiceBillingDetails(
     { label: "Date d’émission", value: formatInvoiceDate(invoice.issueDate), emphasis: true },
     { label: "Date d’échéance", value: formatInvoiceDate(invoice.dueDate), emphasis: true },
   ];
-  if (company.iban) details.push({ label: "Règlement", value: "Virement", emphasis: false });
+  const paymentMethod = invoice.paymentMethod ?? (company.iban ? "BankTransfer" : null);
+  if (paymentMethod && INVOICE_PAYMENT_LABELS[paymentMethod]) {
+    details.push({ label: "Règlement", value: INVOICE_PAYMENT_LABELS[paymentMethod], emphasis: false });
+  }
   if (contract) details.push({ label: "Contrat", value: contract.contractNumber + " · " + contract.title, emphasis: false });
   if (invoice.purchaseOrder) details.push({ label: "Bon de commande", value: invoice.purchaseOrder, emphasis: false });
   if (invoice.serviceDate) details.push({

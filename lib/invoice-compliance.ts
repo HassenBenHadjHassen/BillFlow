@@ -1,6 +1,11 @@
 import { calculateInvoiceTotals, calculateItemTotal, roundMoney } from "./financial";
 
 export const VAT_TREATMENTS = ["Franchise", "Standard", "ReverseCharge", "Exempt"] as const;
+export const INVOICE_PAYMENT_METHODS = ["BankTransfer", "Card", "Cash", "PayPal", "Cheque", "DirectDebit"] as const;
+export const CONTRACT_PENALTY_BASES = ["StatutoryDefault", "Fixed", "LegalInterest", "RequiresReview"] as const;
+export const INVOICE_PAYMENT_LABELS: Record<string, string> = {
+  BankTransfer: "Virement bancaire", Card: "Carte bancaire", Cash: "Espèces", PayPal: "PayPal", Cheque: "Chèque", DirectDebit: "Prélèvement",
+};
 export const FRANCHISE_CIBS = "TVA non applicable, art. L. 223 et s. du code des impositions sur les biens et services (CIBS).";
 export const FRANCHISE_CGI = "TVA non applicable, art. 293 B du code général des impôts (CGI).";
 export const CIBS_START = "2026-09-01";
@@ -30,6 +35,7 @@ export type LegalIssuer = Party & {
   shareCapital?: string | null;
   earlyDiscount?: string | null;
   latePenaltyRate?: number | null;
+  paymentMethod?: string | null;
   cutoverApprovedAt?: Date | null;
 };
 
@@ -59,6 +65,8 @@ export type ComplianceInvoice = {
   vatNotice?: string | null;
   earlyDiscount?: string | null;
   latePenaltyRate?: number | null;
+  latePenaltyBasis?: string | null;
+  paymentMethod?: string | null;
   currency: string;
   subtotal: number;
   total: number;
@@ -164,18 +172,21 @@ export function frenchPenaltyPeriod(value: DateValue, periods: PenaltyPeriod[]) 
 
 export function frenchPaymentConditions(invoice: ComplianceInvoice, issuer: LegalIssuer, period?: PenaltyPeriod) {
   const earlyDiscount = invoice.earlyDiscount?.trim() || issuer.earlyDiscount?.trim() || null;
-  const contractRate = invoice.latePenaltyRate ?? issuer.latePenaltyRate;
-  const rate = contractRate ?? (period ? roundMoney(period.ecbRate + 10) : null);
+  const basis = invoice.latePenaltyBasis;
+  const contractRate = basis === "LegalInterest" ? period?.legalRate
+    : basis === "StatutoryDefault" ? null : invoice.latePenaltyRate ?? (basis ? null : issuer.latePenaltyRate);
+  const rate = contractRate ?? (!basis || basis === "StatutoryDefault" ? period && roundMoney(period.ecbRate + 10) : null) ?? null;
   const minimum = period ? roundMoney(period.legalRate * 3) : null;
+  const validRate = rate != null && minimum != null && rate >= minimum && basis !== "RequiresReview";
   const conditions = [];
   if (earlyDiscount) conditions.push("Escompte pour paiement anticipé : " + earlyDiscount);
-  if (rate != null) {
+  if (validRate) {
     const percentage = new Intl.NumberFormat("fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(rate);
     const formula = contractRate == null ? " (taux de refinancement de la BCE majoré de 10 points, révisé par semestre)" : "";
     conditions.push(`Pénalités de retard : ${percentage} % par an${formula}, exigibles dès le lendemain de l’échéance.`);
   }
   conditions.push("Indemnité forfaitaire pour frais de recouvrement en cas de retard de paiement : 40 €.");
-  return { earlyDiscount, contractRate, rate, minimum, period, conditions };
+  return { earlyDiscount, contractRate, rate, minimum, period, conditions, validRate };
 }
 
 export function validateInvoice(input: {
@@ -271,8 +282,11 @@ export function validateInvoice(input: {
   if (issuer && isFrench(issuer.country) && client.customerType === "Business") {
     const terms = frenchPaymentConditions(invoice, issuer, penalty);
     if (!terms.earlyDiscount) add("early_discount", "Enter the early-payment terms. Use « néant » when no discount is offered.");
+    if (!invoice.paymentMethod && !issuer.paymentMethod) add("payment_method", "Confirm the payment method on the contract, issuer or draft.");
     if (!terms.period) add("penalty_period", "Record the verified ECB and French legal rates for the issue-date semester.");
-    if (terms.rate != null && terms.minimum != null && terms.rate < terms.minimum) {
+    if (invoice.latePenaltyBasis === "RequiresReview" || (invoice.latePenaltyBasis === "Fixed" && invoice.latePenaltyRate == null)) {
+      add("contract_penalty_review", "Resolve the contract’s late-payment clause before selecting the rate to print.", "Review");
+    } else if (terms.rate != null && terms.minimum != null && terms.rate < terms.minimum) {
       add("penalty_conflict", `Review the agreed late-payment rate of ${terms.rate} %. The applicable minimum is ${terms.minimum} %.`, "Review");
     }
     if (isFrench(client.country) && issue >= "2026-09-01") {

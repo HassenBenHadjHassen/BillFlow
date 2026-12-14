@@ -32,6 +32,7 @@ afterEach(() => vi.useRealTimers());
 const frenchIssuer = {
   companyName: "Example studio", legalName: "Hassen Ben Hadj Hassen", legalForm: "EI", country: "France", businessSize: "Micro",
   address: "49 Boulevard Valbenoite", postalCode: "42100", city: "Saint-Étienne", siren: "106003296", siret: "10600329600014", earlyDiscount: "néant",
+  paymentMethod: "BankTransfer",
 };
 
 async function setup(scenario: "ALIZEE" | "General" = "General") {

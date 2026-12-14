@@ -125,6 +125,26 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
     "create_replacement_invoice", "create_credit_note", "create_quote", "record_payment", "send_invoice", "upload_document",
   ]);
   expect(result.tools[0]._meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE] }]);
+  const confirmations = new Set([
+    "create_invoice", "update_invoice", "regenerate_draft_invoice_pdf", "issue_invoice",
+    "create_replacement_invoice", "create_credit_note", "send_invoice",
+  ]);
+  const writes = result.tools.filter((tool: { annotations: { readOnlyHint: boolean } }) => !tool.annotations.readOnlyHint);
+  expect(writes).toHaveLength(11);
+  for (const { name, inputSchema, _meta } of writes) {
+    expect(_meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE, MCP_WRITE_SCOPE] }]);
+    expect(inputSchema.additionalProperties, name).toBe(false);
+    if (confirmations.has(name)) {
+      expect(inputSchema.properties.confirmed, name).toMatchObject({ type: "boolean", const: true });
+      expect(inputSchema.required, name).toContain("confirmed");
+    } else {
+      expect(inputSchema.properties, name).not.toHaveProperty("confirmed");
+    }
+  }
+  const creation = writes.find(({ name }: { name: string }) => name === "create_invoice").inputSchema;
+  expect(creation.required).not.toContain("dueDate");
+  expect(creation.required).not.toContain("currency");
+  expect(creation.properties).toHaveProperty("paymentMethod");
   const blocked = await mcp(rpc("tools/call", issued.access_token, { name: "create_client", arguments: {
     requestId: "readonly-scope", companyName: "Read-only client", email: "readonly@example.invalid",
   } }));
@@ -187,7 +207,7 @@ it("creates records with write consent, replays writes safely, and reads the res
   const issuer = await db.invoiceIssuer.create({ data: {
     legalName: "Example test issuer", legalForm: "EI", companyName: "Example test issuer", country: "France", businessSize: "Micro",
     address: "1 rue du test", postalCode: "75001", city: "Paris", siren: "732829320", siret: "73282932000074",
-    earlyDiscount: "néant", sequencePrefix: `MCP-${suffix.toUpperCase()}`, cutoverApprovedAt: new Date("2026-12-15"),
+    earlyDiscount: "néant", paymentMethod: "BankTransfer", sequencePrefix: `MCP-${suffix.toUpperCase()}`, cutoverApprovedAt: new Date("2026-12-15"),
   } });
   const operations = ["create_client", "create_invoice", "update_invoice", "issue_invoice", "create_quote", "upload_document", "record_payment"];
   let invoiceId: string | undefined;

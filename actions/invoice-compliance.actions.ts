@@ -4,13 +4,59 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth";
 import db from "@/lib/db";
-import { dateKey, frenchDate, isFrench, registrationDigits } from "@/lib/invoice-compliance";
+import { dateKey, frenchDate, isFrench, registrationDigits, validSiren, validSiret } from "@/lib/invoice-compliance";
 import { InvoiceFields, IssuerSchema, PenaltyPeriodSchema, invoiceDate } from "@/schemas";
 import { InvoiceCorrectionService } from "@/services/invoice-correction.service";
 import { InvoiceService } from "@/services/invoice.service";
+import { applyIssuerMigration, previewIssuerMigration } from "@/services/issuer-configuration.service";
 
 function failure(error: unknown) {
   return { success: false as const, error: error instanceof Error ? error.message : "The operation could not be completed." };
+}
+
+export async function previewLegacyIssuerAction(values: unknown) {
+  await requireAuth();
+  try {
+    return { success: true as const, preview: await previewIssuerMigration(values) };
+  } catch (error) {
+    return failure(error);
+  }
+}
+
+export async function applyLegacyIssuerAction(values: unknown, fingerprint: string, confirmed: boolean) {
+  await requireAuth();
+  try {
+    const result = await applyIssuerMigration(values, fingerprint, confirmed);
+    revalidatePath("/settings");
+    revalidatePath("/clients", "layout");
+    revalidatePath("/invoices", "layout");
+    return { success: true as const, ...result };
+  } catch (error) {
+    return failure(error);
+  }
+}
+
+export async function setDefaultIssuerAction(id: string | null) {
+  await requireAuth();
+  try {
+    await db.$transaction(async (tx) => {
+      const settings = await tx.companySettings.findFirst({ orderBy: { id: "asc" } });
+      if (!settings) throw new Error("Set up the business profile first.");
+      if (id) {
+        const issuer = await tx.invoiceIssuer.findUniqueOrThrow({ where: { id } });
+        if (!isFrench(issuer.country) || !validSiren(issuer.siren) || !validSiret(issuer.siret) ||
+            !registrationDigits(issuer.siret).startsWith(registrationDigits(issuer.siren))) {
+          throw new Error("Choose a verified French issuer with a SIREN and SIRET.");
+        }
+      }
+      await tx.companySettings.update({ where: { id: settings.id }, data: { defaultIssuerId: id } });
+    });
+    revalidatePath("/settings");
+    revalidatePath("/invoices/new");
+    return { success: true as const };
+  } catch (error) {
+    return failure(error);
+  }
 }
 
 export async function saveIssuerAction(id: string | null, values: unknown) {

@@ -48,11 +48,12 @@ export default async function NewInvoicePage({
   return (
     <InvoiceBuilder
       clients={clients}
-      contracts={contracts.map(({ id, clientId, title, contractNumber, currency, paymentTerms, amount, issuerId }) => ({
-        id, clientId, title, contractNumber, currency, paymentTerms, amount, issuerId,
+      contracts={contracts.map(({ id, clientId, title, contractNumber, currency, paymentTerms, amount, issuerId, vatTreatment, invoiceTaxRate, paymentMethod }) => ({
+        id, clientId, title, contractNumber, currency, paymentTerms, amount, issuerId, vatTreatment, invoiceTaxRate, paymentMethod,
       }))}
       company={company}
       issuers={issuers}
+      defaultIssuerId={company.defaultIssuerId}
       today={frenchDate()}
       importHref={"/invoices/new?" + importParams}
       {...initial}

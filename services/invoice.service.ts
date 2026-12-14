@@ -5,12 +5,12 @@ import { formatInvoiceNumber, INVOICE_TAX_RATE } from "@/lib/invoice";
 import { resolveVatTreatment } from "@/lib/invoice-compliance";
 import { operationId } from "@/lib/mcp/mutations";
 import { InvoiceIssuanceService } from "./invoice-issuance.service";
-import { invoiceInclude, invoiceTransaction, isDraft, itemOrder, persistInvoicePdf, prepareInvoiceDocument, type InvoiceTransaction } from "./invoice-record";
+import { invoiceInclude, invoiceTransaction, isDraft, itemOrder, persistInvoicePdf, prepareInvoiceDocument, resolveDraftIssuer, type InvoiceTransaction } from "./invoice-record";
 import { StorageService } from "./storage.service";
 
-function prepareItems(input: InvoiceInput["items"], treatment?: string | null) {
+function prepareItems(input: InvoiceInput["items"], treatment?: string | null, defaultRate?: number | null) {
   const items = input.map((item, position) => ({
-    ...item, position, taxRate: treatment === "Standard" ? item.taxRate : INVOICE_TAX_RATE,
+    ...item, position, taxRate: treatment === "Standard" ? item.taxRate ?? defaultRate ?? INVOICE_TAX_RATE : INVOICE_TAX_RATE,
     total: calculateItemTotal(item.quantity, item.unitPrice, item.discount),
   }));
   const totals = calculateInvoiceTotals(items);
@@ -29,6 +29,7 @@ function legalFields(data: InvoiceInput) {
     advancePaymentDate: data.advancePaymentDate ? new Date(data.advancePaymentDate) : null,
     purchaseOrder: data.purchaseOrder ?? null,
     purchaseOrderRequired: data.purchaseOrderRequired ?? null,
+    paymentMethod: data.paymentMethod ?? null,
     operationType: data.operationType ?? null,
     deliveryAddress: data.deliveryAddress ?? null,
     vatOnDebits: data.vatOnDebits ?? null,
@@ -449,8 +450,16 @@ export class InvoiceService {
       if (!client) throw new Error("Choose an active client.");
       const contract = data.contractId ? await tx.contract.findFirst({ where: { id: data.contractId, clientId: client.id, isArchived: false } }) : null;
       if (data.contractId && !contract) throw new Error("Choose an active contract belonging to this client.");
-      if (data.issuerId && contract?.issuerId && data.issuerId !== contract.issuerId) throw new Error("Choose the issuer named on this contract.");
+      const issuer = await resolveDraftIssuer(tx, data.issuerId, contract, client, data.issuerId !== null);
       const issueDate = new Date(data.issueDate);
+      const settings = !data.dueDate && !contract ? await tx.companySettings.findFirst({ orderBy: { id: "asc" },
+        select: { defaultPaymentTerms: true } }) : null;
+      const dueDate = new Date(data.dueDate ?? issueDate);
+      if (!data.dueDate) {
+        const terms = contract?.paymentTerms ?? settings?.defaultPaymentTerms;
+        if (terms == null) throw new Error("Choose a due date or configure payment terms before creating the draft.");
+        dueDate.setUTCDate(dueDate.getUTCDate() + terms);
+      }
       const baseNumber = data.invoiceNumber || formatInvoiceNumber(client.companyName, issueDate);
       let invoiceNumber = baseNumber;
       const matches = await tx.invoice.findMany({ where: { invoiceNumber: { startsWith: baseNumber } }, select: { invoiceNumber: true } });
@@ -458,13 +467,13 @@ export class InvoiceService {
       if (data.invoiceNumber && usedNumbers.has(invoiceNumber)) throw new Error("An invoice with this reference already exists.");
       for (let suffix = 2; usedNumbers.has(invoiceNumber); suffix++) invoiceNumber = baseNumber + "-" + suffix;
       const legal = legalFields(data);
-      legal.vatTreatment ??= contract?.vatTreatment ?? null;
-      const { items, totals } = prepareItems(data.items, legal.vatTreatment);
+      legal.vatTreatment ??= contract?.vatTreatment ?? issuer?.defaultVatTreatment ?? null;
+      const { items, totals } = prepareItems(data.items, legal.vatTreatment, contract?.invoiceTaxRate);
       const invoice = await tx.invoice.create({
         data: {
-          clientId: client.id, contractId: contract?.id, issuerId: data.issuerId ?? contract?.issuerId,
-          invoiceNumber, draftReference: invoiceNumber, source: "Generated", issueDate, dueDate: new Date(data.dueDate),
-          currency: data.currency, ...totals, ...legal, status: "Draft",
+          clientId: client.id, contractId: contract?.id, issuerId: issuer?.id,
+          invoiceNumber, draftReference: invoiceNumber, source: "Generated", issueDate, dueDate,
+          currency: data.currency ?? contract?.currency ?? issuer?.defaultCurrency ?? "EUR", ...totals, ...legal, status: "Draft",
           notes: data.notes ?? null, showUnitPrice: data.showUnitPrice, items: { create: items },
         },
         include: invoiceInclude,
@@ -507,16 +516,18 @@ export class InvoiceService {
       if (!client) throw new Error("Choose an active client.");
       const contract = data.contractId ? await tx.contract.findFirst({ where: { id: data.contractId, clientId: client.id, isArchived: false } }) : null;
       if (data.contractId && !contract) throw new Error("Choose an active contract belonging to this client.");
-      if (data.issuerId && contract?.issuerId && data.issuerId !== contract.issuerId) throw new Error("Choose the issuer named on this contract.");
+      const issuer = await resolveDraftIssuer(tx, data.issuerId, contract, client, false);
       const legal = legalFields(data);
-      const replaceItems = patch.items !== undefined || (current.items.length > 0 && current.vatTreatment !== legal.vatTreatment);
-      const replacement = replaceItems ? prepareItems(data.items, legal.vatTreatment) : null;
+      legal.vatTreatment ??= contract?.vatTreatment ?? issuer?.defaultVatTreatment ?? null;
+      const replaceItems = patch.items !== undefined || (current.items.length > 0 &&
+        (patch.vatTreatment !== undefined || patch.vatNotice !== undefined) && current.vatTreatment !== legal.vatTreatment);
+      const replacement = replaceItems ? prepareItems(data.items, legal.vatTreatment, contract?.invoiceTaxRate) : null;
       const invoice = await tx.invoice.update({
         where: { id },
         data: {
-          clientId: data.clientId, contractId: data.contractId || null, issuerId: data.issuerId ?? contract?.issuerId ?? null,
+          clientId: data.clientId, contractId: data.contractId || null, issuerId: issuer?.id ?? null,
           invoiceNumber: data.invoiceNumber, draftReference: data.invoiceNumber, ...legal,
-          issueDate: new Date(data.issueDate), dueDate: new Date(data.dueDate), currency: data.currency,
+          issueDate: new Date(data.issueDate), dueDate: data.dueDate ? new Date(data.dueDate) : current.dueDate, currency: data.currency,
           notes: data.notes ?? null, showUnitPrice: data.showUnitPrice,
           ...(replacement && { ...replacement.totals, items: { deleteMany: {}, create: replacement.items } }),
         },

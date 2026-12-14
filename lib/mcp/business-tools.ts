@@ -24,6 +24,7 @@ import { filterAudit } from "@/services/invoice-audit.service";
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const requestId = z.string().trim().min(8).max(120).describe("A fresh unique ID for this action. Reuse it with the same details if retrying.");
+const confirmation = z.literal(true).describe("Set to true only after the user has explicitly approved this action.");
 const recordId = z.string().regex(/^[A-Za-z0-9_:-]{1,120}$/);
 const date = z.string().date().describe("Calendar date in YYYY-MM-DD format (UTC).");
 const currency = z.string().regex(/^[A-Z]{3}$/);
@@ -118,7 +119,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
         orderBy: [{ companyName: "asc" }, { id: "asc" }], take: limit + 1,
         ...(cursor && { cursor: { id: key(cursor, "client") }, skip: 1 }),
         select: { id: true, companyName: true, contactName: true, email: true, phone: true, address: true, city: true,
-          postalCode: true, country: true, vatNumber: true, siret: true, siren: true, customerType: true, isArchived: true },
+          postalCode: true, country: true, vatNumber: true, siret: true, siren: true, customerType: true, purchaseOrderRequired: true, isArchived: true },
       });
       const page = clients.slice(0, limit);
       return result({ clients: page.map((client) => ({ ...client, url: url(base, "client", client.id) })), nextCursor: clients.length > limit ? page.at(-1)?.id : null });
@@ -142,12 +143,16 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     catch { return unavailable("Choose a draft. Use the historical audit for issued invoices."); }
   });
   server.registerTool("list_invoice_issuers", {
-    description: "List distinct configured legal issuers and their numbering readiness.",
+    description: "List configured legal issuers, including the French default and numbering readiness.",
     annotations: READ_ONLY, _meta: readMeta,
-  }, async () => result({ issuers: await db.invoiceIssuer.findMany({
-    orderBy: { legalName: "asc" },
-    select: { id: true, legalName: true, legalForm: true, country: true, siren: true, cutoverApprovedAt: true },
-  }) }));
+  }, async () => {
+    const [issuers, settings] = await db.$transaction([
+      db.invoiceIssuer.findMany({ orderBy: { legalName: "asc" }, select: { id: true, legalName: true, legalForm: true, country: true,
+        siren: true, siret: true, defaultVatTreatment: true, defaultCurrency: true, paymentMethod: true, cutoverApprovedAt: true } }),
+      db.companySettings.findFirst({ orderBy: { id: "asc" }, select: { defaultIssuerId: true } }),
+    ]);
+    return result({ issuers: issuers.map((issuer) => ({ ...issuer, isDefault: issuer.id === settings?.defaultIssuerId })) });
+  });
   server.registerTool("get_invoice_audit", {
     description: "Read original-PDF audit results, including records that require manual review.",
     inputSchema: {
@@ -183,8 +188,9 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
   function writeTool<S extends z.ZodRawShape>(name: string, description: string, schema: z.ZodObject<S>,
     run: (input: z.output<z.ZodObject<S>>) => Promise<Record<string, unknown>>,
     options: { destructive?: boolean; external?: boolean; file?: boolean } = {}) {
+    const inputSchema = schema.strict();
     server.registerTool(name, {
-      description, inputSchema: schema,
+      description, inputSchema,
       annotations: { ...writeAnnotation, destructiveHint: options.destructive ?? false, openWorldHint: options.external ?? false },
       _meta: { ...writeMeta, ...(options.file && { "openai/fileParams": ["file"] }) },
     }, async (args, context) => {
@@ -195,7 +201,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
         ] };
         return denied;
       }
-      try { return result(await run(schema.parse(args))); }
+      try { return result(await run(inputSchema.parse(args))); }
       catch (error) {
         if (error instanceof InvoiceComplianceError) return unavailable(error.message);
         if (error instanceof BillFlowActionError) return unavailable(error.message);
@@ -220,15 +226,15 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
       return { ...client, url: url(base, "client", client.id) };
     });
 
-  writeTool("create_invoice", "Generate a draft invoice and its PDF. Use an existing client ID and get confirmation of the issue date, due date, currency, and line items before creating it. Call send_invoice separately when authorized to email it.",
-    InvoiceFields.extend({ requestId, confirmed: z.literal(true) }), async ({ requestId, confirmed, ...input }) => {
+  writeTool("create_invoice", "Generate a draft invoice and its PDF after explicit confirmation. Use an existing client ID. Use the linked contract and issuer defaults for known billing terms. Review the draft before issuing or emailing it separately.",
+    InvoiceFields.extend({ requestId, confirmed: confirmation }), async ({ requestId, confirmed, ...input }) => {
       const data = InvoiceSchema.parse({ ...input, clientId: key(input.clientId, "client"), contractId: input.contractId ? key(input.contractId, "contract") : input.contractId });
       const invoice = await runMutation("create_invoice", requestId, data, async (transaction) => invoiceResult(await InvoiceService.createInvoice(data, { transaction })));
       return { ...invoice, url: url(base, "invoice", invoice.id) };
     });
 
   writeTool("update_invoice", "Update a draft invoice and regenerate its PDF. Supply only the fields to change. If items is present, it replaces all line items. Confirm changes with the user before editing.",
-    z.object({ requestId, invoiceId: recordId, changes: invoicePatch, confirmed: z.literal(true) }), async ({ requestId, invoiceId, changes }) => {
+    z.object({ requestId, invoiceId: recordId, changes: invoicePatch, confirmed: confirmation }), async ({ requestId, invoiceId, changes }) => {
       if (!Object.keys(changes).length) throw new BillFlowActionError("Provide at least one invoice field to change.");
       const id = key(invoiceId, "invoice");
       const invoice = await runMutation("update_invoice", requestId, { id, changes }, async (transaction) => {
@@ -239,7 +245,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
       return { ...invoice, url: url(base, "invoice", invoice.id) };
     }, { destructive: true });
 
-  const confirmedInvoice = z.object({ requestId, invoiceId: recordId, confirmed: z.literal(true) });
+  const confirmedInvoice = z.object({ requestId, invoiceId: recordId, confirmed: confirmation });
   writeTool("regenerate_draft_invoice_pdf", "Regenerate the current draft PDF after the user confirms the draft. The invoice stays in draft.",
     confirmedInvoice, async ({ requestId, invoiceId }) => {
       const id = key(invoiceId, "invoice");
@@ -259,7 +265,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     writeTool(tool, method === "Replacement"
       ? "Issue an approved replacement for an unpaid invoice using the owner's dashboard approval reference."
       : "Issue the owner's approved credit note and linked replacement together, retaining the existing payment ledger.",
-    z.object({ requestId, approvalId: recordId, confirmed: z.literal(true) }), async ({ requestId, approvalId }) => {
+    z.object({ requestId, approvalId: recordId, confirmed: confirmation }), async ({ requestId, approvalId }) => {
       const record = await runMutation(tool, requestId, { approvalId }, (transaction) => InvoiceCorrectionService.issue(approvalId, method, transaction));
       return { id: record.id, originalId: record.originalId, creditNoteId: record.creditNoteId, replacementId: record.replacementId };
     });
@@ -312,7 +318,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     });
 
   writeTool("send_invoice", "Email the invoice PDF to the client’s saved billing address. Ask the user to confirm the invoice and the exact recipient before invoking. BillFlow checks the supplied email against the client record and prevents duplicate deliveries.",
-    z.object({ invoiceId: recordId, recipientEmail: z.string().trim().email(), confirmed: z.literal(true) }), async ({ invoiceId, recipientEmail }) => {
+    z.object({ invoiceId: recordId, recipientEmail: z.string().trim().email(), confirmed: confirmation }), async ({ invoiceId, recipientEmail }) => {
       const delivery = await sendInvoice(invoiceId, recipientEmail);
       return { ...delivery, url: url(base, "invoice", delivery.invoiceId) };
     }, { external: true });

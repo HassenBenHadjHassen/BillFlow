@@ -204,8 +204,11 @@ export class ContractService {
           vatTreatment: data.vatTreatment,
           invoiceTaxRate: data.invoiceTaxRate,
           purchaseOrder: data.purchaseOrder,
+          purchaseOrderRequired: data.purchaseOrderRequired,
+          paymentMethod: data.paymentMethod,
           earlyDiscount: data.earlyDiscount,
           latePenaltyRate: data.latePenaltyRate,
+          latePenaltyBasis: data.latePenaltyBasis,
           status: data.status || "Active",
           signedDate,
           notes: data.notes || null,
@@ -294,30 +297,57 @@ export class ContractService {
     return uploaded.fileUrl;
   }
 
-  static async updateContract(id: string, data: Partial<ContractInput>) {
-    return db.contract.update({
-      where: { id },
-      data: {
-        ...(data.title && { title: data.title }),
-        ...(data.contractNumber && { contractNumber: data.contractNumber }),
-        ...(data.description !== undefined && { description: data.description }),
-        ...(data.startDate && { startDate: new Date(data.startDate) }),
-        ...(data.endDate !== undefined && { endDate: data.endDate ? new Date(data.endDate) : null }),
-        ...(data.renewalDate !== undefined && { renewalDate: data.renewalDate ? new Date(data.renewalDate) : null }),
-        ...(data.amount !== undefined && { amount: data.amount }),
-        ...(data.currency && { currency: data.currency }),
-        ...(data.billingFrequency && { billingFrequency: data.billingFrequency }),
-        ...(data.paymentTerms !== undefined && { paymentTerms: data.paymentTerms }),
-        issuerId: data.issuerId,
-        vatTreatment: data.vatTreatment,
-        invoiceTaxRate: data.invoiceTaxRate,
-        purchaseOrder: data.purchaseOrder,
-        earlyDiscount: data.earlyDiscount,
-        latePenaltyRate: data.latePenaltyRate,
-        ...(data.status && { status: data.status }),
-        ...(data.signedDate !== undefined && { signedDate: data.signedDate ? new Date(data.signedDate) : null }),
-        ...(data.notes !== undefined && { notes: data.notes }),
-      },
+  static async updateContract(id: string, data: Partial<ContractInput>, review?: { reviewerId: string; confirmed: boolean; evidence: string }) {
+    return db.$transaction(async (tx) => {
+      const current = await tx.contract.findUniqueOrThrow({ where: { id } });
+      const issuerChanged = data.issuerId !== undefined && current.issuerId !== data.issuerId;
+      const latePenaltyBasis = issuerChanged && !current.issuerId && data.issuerId && !current.latePenaltyBasis && !data.latePenaltyBasis
+        ? "RequiresReview" : data.latePenaltyBasis;
+      const penaltyChanged = (latePenaltyBasis !== undefined && current.latePenaltyBasis !== latePenaltyBasis) ||
+        (data.latePenaltyRate !== undefined && current.latePenaltyRate !== data.latePenaltyRate);
+      let issuerApproval: string | undefined;
+      if (issuerChanged || penaltyChanged) {
+        if (current.isArchived) throw new Error("Review billing terms on an active contract.");
+        const evidence = review?.evidence.trim();
+        if (!review?.confirmed || !evidence || evidence.length < 15) {
+          throw new Error("Confirm the reviewed agreement and record its evidence before changing the contract issuer or penalty clause.");
+        }
+        const previous: unknown[] = current.issuerApproval ? JSON.parse(current.issuerApproval) : [];
+        issuerApproval = JSON.stringify([...previous, {
+          reviewerId: review.reviewerId, approvedAt: new Date().toISOString(), evidence: evidence.slice(0, 2000),
+          oldIssuerId: current.issuerId, issuerId: data.issuerId === undefined ? current.issuerId : data.issuerId,
+          oldLatePenaltyBasis: current.latePenaltyBasis, latePenaltyBasis: latePenaltyBasis === undefined ? current.latePenaltyBasis : latePenaltyBasis,
+          oldLatePenaltyRate: current.latePenaltyRate, latePenaltyRate: data.latePenaltyRate === undefined ? current.latePenaltyRate : data.latePenaltyRate,
+        }]);
+      }
+      return tx.contract.update({
+        where: { id },
+        data: {
+          ...(data.title && { title: data.title }),
+          ...(data.contractNumber && { contractNumber: data.contractNumber }),
+          description: data.description,
+          ...(data.startDate && { startDate: new Date(data.startDate) }),
+          ...(data.endDate !== undefined && { endDate: data.endDate ? new Date(data.endDate) : null }),
+          ...(data.renewalDate !== undefined && { renewalDate: data.renewalDate ? new Date(data.renewalDate) : null }),
+          amount: data.amount,
+          ...(data.currency && { currency: data.currency }),
+          ...(data.billingFrequency && { billingFrequency: data.billingFrequency }),
+          paymentTerms: data.paymentTerms,
+          issuerId: data.issuerId,
+          issuerApproval,
+          vatTreatment: data.vatTreatment,
+          invoiceTaxRate: data.invoiceTaxRate,
+          purchaseOrder: data.purchaseOrder,
+          purchaseOrderRequired: data.purchaseOrderRequired,
+          paymentMethod: data.paymentMethod,
+          earlyDiscount: data.earlyDiscount,
+          latePenaltyRate: data.latePenaltyRate,
+          latePenaltyBasis,
+          ...(data.status && { status: data.status }),
+          ...(data.signedDate !== undefined && { signedDate: data.signedDate ? new Date(data.signedDate) : null }),
+          notes: data.notes,
+        },
+      });
     });
   }
 
@@ -370,6 +400,9 @@ export class ContractService {
           invoiceTaxRate: oldContract.invoiceTaxRate,
           earlyDiscount: oldContract.earlyDiscount,
           latePenaltyRate: oldContract.latePenaltyRate,
+          latePenaltyBasis: oldContract.latePenaltyBasis,
+          paymentMethod: oldContract.paymentMethod,
+          purchaseOrderRequired: oldContract.purchaseOrderRequired,
           status: "Active",
           notes: data.notes || `Renewed from ${oldContract.contractNumber}`,
           previousContractId: oldContract.id,

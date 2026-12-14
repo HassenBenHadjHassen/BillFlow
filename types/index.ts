@@ -24,6 +24,7 @@ export interface ClientDTO {
   siret: string | null;
   siren?: string | null;
   customerType?: string | null;
+  purchaseOrderRequired?: boolean | null;
   billingAddress?: string | null;
   notes: string | null;
   isArchived: boolean;

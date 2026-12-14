@@ -3,8 +3,9 @@
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import type { InvoiceIssuer, InvoicePenaltyPeriod } from "@prisma/client";
-import { approveCutoverAction, saveIssuerAction, savePenaltyPeriodAction } from "@/actions/invoice-compliance.actions";
-import { dateKey, verifiedPenaltyPeriods } from "@/lib/invoice-compliance";
+import { approveCutoverAction, saveIssuerAction, savePenaltyPeriodAction, setDefaultIssuerAction } from "@/actions/invoice-compliance.actions";
+import { dateKey, isFrench, VAT_TREATMENTS, verifiedPenaltyPeriods } from "@/lib/invoice-compliance";
+import { PaymentMethodSelect } from "@/components/invoices/invoice-term-fields";
 
 const textFields = {
   legalName: "Legal name", legalForm: "Legal form (EI for an entrepreneur individuel)", companyName: "Commercial name",
@@ -14,7 +15,7 @@ const textFields = {
   sequencePrefix: "Unique invoice series prefix",
 } as const;
 
-export function InvoiceComplianceSettings({ issuers, periods }: { issuers: InvoiceIssuer[]; periods: InvoicePenaltyPeriod[] }) {
+export function InvoiceComplianceSettings({ issuers, periods, defaultIssuerId }: { issuers: InvoiceIssuer[]; periods: InvoicePenaltyPeriod[]; defaultIssuerId: string | null }) {
   const router = useRouter();
   const [selected, setSelected] = useState("");
   const [busy, setBusy] = useState(false);
@@ -42,11 +43,12 @@ export function InvoiceComplianceSettings({ issuers, periods }: { issuers: Invoi
       <label className="bf-field">Issuer
         <select className="bf-select" value={selected} onChange={(event) => { setSelected(event.target.value); setFeedback(""); }}>
           <option value="">Add an issuer</option>
-          {issuers.map(({ id, legalName }) => <option key={id} value={id}>{legalName}</option>)}
+          {issuers.map(({ id, legalName }) => <option key={id} value={id}>{legalName}{id === defaultIssuerId ? " (French default)" : ""}</option>)}
         </select>
       </label>
       <form key={selected} className="space-y-4" onSubmit={(event) => submit(event, (values) => saveIssuerAction(issuer?.id ?? null, {
-        ...Object.fromEntries(values), businessSize: values.get("businessSize") || null,
+        ...Object.fromEntries(values), businessSize: values.get("businessSize") || null, paymentMethod: values.get("paymentMethod") || null,
+        defaultVatTreatment: values.get("defaultVatTreatment") || null, defaultCurrency: values.get("defaultCurrency") || null,
         latePenaltyRate: values.get("latePenaltyRate") ? Number(values.get("latePenaltyRate")) : null,
       }), "Issuer profile saved.")}>
         <div className="grid gap-3 md:grid-cols-3">
@@ -69,9 +71,20 @@ export function InvoiceComplianceSettings({ issuers, periods }: { issuers: Invoi
           <label className="bf-field">Agreed annual late rate (%)
             <input className="bf-input" name="latePenaltyRate" type="number" step="0.01" min="0" max="100" defaultValue={issuer?.latePenaltyRate ?? ""} placeholder="ECB + 10 points when blank" />
           </label>
+          <label className="bf-field">Default VAT regime
+            <select className="bf-select" name="defaultVatTreatment" defaultValue={issuer?.defaultVatTreatment ?? ""}>
+              <option value="">Not yet confirmed</option>
+              {VAT_TREATMENTS.map((vat) => <option key={vat} value={vat}>{vat === "Franchise" ? "Franchise en base" : vat}</option>)}
+            </select>
+          </label>
+          <label className="bf-field">Default currency<input className="bf-input" name="defaultCurrency" maxLength={3} defaultValue={issuer?.defaultCurrency ?? ""} placeholder="EUR" /></label>
+          <label className="bf-field">Payment method <PaymentMethodSelect value={issuer?.paymentMethod} /></label>
         </div>
         <button className="bf-button-primary" disabled={busy}>Save issuer</button>
       </form>
+      {issuer && isFrench(issuer.country) && <form onSubmit={(event) => submit(event, () => setDefaultIssuerAction(issuer.id === defaultIssuerId ? null : issuer.id), "Default issuer setting saved.")}>
+        <button className="bf-link" disabled={busy}>{issuer.id === defaultIssuerId ? "Clear French default" : "Set as French default"}</button>
+      </form>}
       {issuer && !issuer.cutoverApprovedAt && (
         <form key={issuer.id} className="space-y-3 border-t border-border pt-5" onSubmit={(event) => submit(event, (values) => approveCutoverAction(issuer.id, {
           lastNumber: Number(values.get("lastNumber")), lastIssueDate: values.get("lastIssueDate") || null,

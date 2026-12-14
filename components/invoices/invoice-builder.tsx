@@ -11,7 +11,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
 import { calculateInvoiceTotals, calculateItemTotal, formatCurrency } from "@/lib/financial";
-import { formatInvoiceNumber, INVOICE_TAX_RATE, type INVOICE_VAT_NOTICES, type InvoiceParty, type InvoiceCompany } from "@/lib/invoice";
+import { formatInvoiceNumber, INVOICE_TAX_RATE, type InvoiceParty, type InvoiceCompany } from "@/lib/invoice";
+import { isFrench, resolveVatTreatment, VAT_TREATMENTS } from "@/lib/invoice-compliance";
 import type { CompanySettingsDTO } from "@/types";
 import { InvoicePreview } from "./invoice-preview";
 
@@ -25,9 +26,15 @@ type ContractChoice = {
   paymentTerms: number;
   amount: number;
   issuerId?: string | null;
+  vatTreatment?: string | null;
+  invoiceTaxRate?: number | null;
+  paymentMethod?: string | null;
 };
 type Line = { id: number; description: string; quantity: string; unitPrice: string };
-type VatNotice = "" | keyof typeof INVOICE_VAT_NOTICES;
+type VatTreatment = (typeof VAT_TREATMENTS)[number];
+const vatLabels: Record<VatTreatment, string> = {
+  Franchise: "French franchise en base", Standard: "Standard VAT", ReverseCharge: "Reverse charge", Exempt: "Exempt",
+};
 const templates = ["Consulting", "Development", "Maintenance"];
 const dateInput = (date: Date) => format(date, "yyyy-MM-dd");
 const blankLine: Omit<Line, "id"> = { description: "", quantity: "1", unitPrice: "" };
@@ -40,12 +47,13 @@ function Field({ id, label, children }: { id: string; label: string; children: R
 }
 
 export function InvoiceBuilder({
-  clients, contracts, company, issuers, today, importHref, initialClientId, initialContractId, initialAmount, initialPeriodStart, initialPeriodEnd,
+  clients, contracts, company, issuers, defaultIssuerId, today, importHref, initialClientId, initialContractId, initialAmount, initialPeriodStart, initialPeriodEnd,
 }: {
   clients: ClientChoice[];
   contracts: ContractChoice[];
   company: CompanySettingsDTO;
-  issuers: (InvoiceCompany & { id: string; legalName: string })[];
+  issuers: (InvoiceCompany & { id: string; legalName: string; defaultVatTreatment: string | null; defaultCurrency: string | null; paymentMethod: string | null })[];
+  defaultIssuerId: string | null;
   today: string;
   importHref: string;
   initialClientId?: string;
@@ -74,7 +82,7 @@ export function InvoiceBuilder({
   const [periodEnd, setPeriodEnd] = useState(initialPeriodEnd ?? "");
   const [notes, setNotes] = useState("");
   const [showUnitPrice, setShowUnitPrice] = useState(true);
-  const [vatNotice, setVatNotice] = useState<VatNotice>("");
+  const [vatOverride, setVatOverride] = useState<VatTreatment | "">("");
   const [lines, setLines] = useState<Line[]>(() => [{
     ...blankLine,
     id: 0,
@@ -87,17 +95,22 @@ export function InvoiceBuilder({
   const client = clients.find((entry) => entry.id === clientId);
   const clientContracts = contracts.filter((entry) => entry.clientId === clientId);
   const contract = clientContracts.find((entry) => entry.id === contractId);
-  const issuer = issuers.find(({ id }) => id === (contract?.issuerId ?? issuerId));
+  const inheritedIssuerId = contract ? contract.issuerId : isFrench(client?.country) ? defaultIssuerId : null;
+  const issuer = issuers.find(({ id }) => id === (contract?.issuerId ?? (issuerId || inheritedIssuerId)));
   const invoiceNumber = numberOverride ?? (client ? formatInvoiceNumber(client.companyName, parseISO(issueDate || today)) : "");
   const terms = contract?.paymentTerms ?? company.defaultPaymentTerms;
   const dueDate = dueDateOverride ?? (issueDate ? dateInput(addDays(parseISO(issueDate), terms)) : "");
-  const currency = currencyOverride ?? contract?.currency ?? company.defaultCurrency;
+  const currency = currencyOverride ?? contract?.currency ?? issuer?.defaultCurrency ?? company.defaultCurrency;
+  const configuredVat = resolveVatTreatment(contract?.vatTreatment ?? issuer?.defaultVatTreatment);
+  const inheritedVat = VAT_TREATMENTS.find((vat) => vat === configuredVat);
+  const vatTreatment = vatOverride || inheritedVat;
+  const taxRate = vatTreatment === "Standard" ? contract?.invoiceTaxRate ?? INVOICE_TAX_RATE : INVOICE_TAX_RATE;
   const currencies = Array.from(new Set([currency, "EUR", "USD", "GBP", company.defaultCurrency]));
   const items = lines.map((line) => ({
     description: line.description.trim(),
     quantity: Number(line.quantity),
     unitPrice: Number(line.unitPrice),
-    taxRate: INVOICE_TAX_RATE,
+    taxRate,
     total: calculateItemTotal(Number(line.quantity), Number(line.unitPrice)),
   }));
   const totals = calculateInvoiceTotals(items);
@@ -143,14 +156,14 @@ export function InvoiceBuilder({
       const result = await createInvoiceAction({
         clientId,
         contractId: contract?.id,
-        issuerId: issuer?.id,
+        issuerId: contract?.issuerId ? undefined : issuerId || undefined,
         invoiceNumber: numberOverride ?? undefined,
         issueDate,
         dueDate,
         currency,
         notes,
         showUnitPrice,
-        vatNotice: vatNotice || undefined,
+        vatTreatment: vatOverride || undefined,
         billingPeriodStart: periodStart || undefined,
         billingPeriodEnd: periodEnd || undefined,
         items: items.filter((item) => item.description || item.unitPrice),
@@ -198,8 +211,8 @@ export function InvoiceBuilder({
               {!clients.length && <p className="text-sm text-slate-500">Add a client in the <Link href="/clients" className="font-medium underline">client directory</Link> to create an invoice.</p>}
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field id="invoice-issuer" label="Legal issuer">
-                  <select id="invoice-issuer" className="bf-select" value={issuer?.id ?? ""} disabled={Boolean(contract?.issuerId)} onChange={(event) => setIssuerId(event.target.value)}>
-                    <option value="">To confirm</option>
+                  <select id="invoice-issuer" className="bf-select" value={contract?.issuerId ?? issuerId} disabled={Boolean(contract?.issuerId)} onChange={(event) => setIssuerId(event.target.value)}>
+                    <option value="">{issuers.find(({ id }) => id === inheritedIssuerId)?.legalName ?? "To confirm"}</option>
                     {issuers.map(({ id, legalName }) => <option value={id} key={id}>{legalName}</option>)}
                   </select>
                 </Field>
@@ -207,6 +220,7 @@ export function InvoiceBuilder({
                   <select id="invoice-client" required className="bf-select" value={clientId} onChange={(event) => {
                     changeContract("");
                     setClientId(event.target.value);
+                    setIssuerId("");
                     setNumberOverride(null);
                   }}>
                     <option value="">Choose a client</option>
@@ -300,10 +314,9 @@ export function InvoiceBuilder({
                 Show unit prices and line totals
               </label>
               <Field id="invoice-vat-note" label="VAT treatment">
-                <select id="invoice-vat-note" className="bf-select" value={vatNotice} onChange={(event) => setVatNotice(event.target.value as VatNotice)}>
-                  <option value="">To confirm on the draft</option>
-                  <option value="exemption">French franchise en base</option>
-                  <option value="reverseCharge">Reverse charge</option>
+                <select id="invoice-vat-note" className="bf-select" value={vatOverride} onChange={(event) => setVatOverride(event.target.value as VatTreatment | "")}>
+                  <option value="">{inheritedVat ? `${vatLabels[inheritedVat]} (inherited)` : "To confirm on the draft"}</option>
+                  {VAT_TREATMENTS.map((vat) => <option value={vat} key={vat}>{vatLabels[vat]}</option>)}
                 </select>
               </Field>
               <Field id="invoice-notes" label="Payment terms and notes">
@@ -323,7 +336,9 @@ export function InvoiceBuilder({
             company={issuer ?? { companyName: "Émetteur à confirmer" }}
             client={client}
             contract={contract}
-            invoice={{ invoiceNumber, issueDate, dueDate, currency, taxRate: INVOICE_TAX_RATE, notes: notes.trim(), showUnitPrice, vatNotice, billingPeriodStart: periodStart, billingPeriodEnd: periodEnd, ...totals }}
+            invoice={{ invoiceNumber, issueDate, dueDate, currency, taxRate, notes: notes.trim(), showUnitPrice, vatTreatment,
+              paymentMethod: contract?.paymentMethod ?? issuer?.paymentMethod, operationType: contract ? "Services" : null,
+              billingPeriodStart: periodStart, billingPeriodEnd: periodEnd, ...totals }}
             items={items}
           />
         </aside>

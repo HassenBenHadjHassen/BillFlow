@@ -10,6 +10,7 @@ import {
 import { updateInvoiceStatusAction } from "@/actions/invoice.actions";
 import { dateKey, resolveVatTreatment, type ComplianceFinding } from "@/lib/invoice-compliance";
 import { formatCurrency } from "@/lib/financial";
+import { PaymentMethodSelect, PurchaseOrderSelect, purchaseOrderValue } from "./invoice-term-fields";
 
 type Preview = Extract<Awaited<ReturnType<typeof previewCorrectionAction>>, { success: true }>["preview"];
 type History = {
@@ -57,7 +58,8 @@ export function DraftCompliancePanel({ invoice, issuers, findings }: {
         earlyDiscount: text("earlyDiscount"), latePenaltyRate: text("latePenaltyRate") === null ? null : Number(text("latePenaltyRate")),
         serviceDate: text("serviceDate"), advancePaymentDate: text("advancePaymentDate"),
         billingPeriodStart: text("billingPeriodStart"), billingPeriodEnd: text("billingPeriodEnd"),
-        purchaseOrder: text("purchaseOrder"), purchaseOrderRequired: text("purchaseOrderRequired") === null ? null : text("purchaseOrderRequired") === "yes",
+        purchaseOrder: text("purchaseOrder"), purchaseOrderRequired: purchaseOrderValue(form.get("purchaseOrderRequired")),
+        paymentMethod: text("paymentMethod"),
         vatOnDebits: form.has("vatOnDebits"),
         ...(invoice.items.length || items.length ? { items } : {}),
       });
@@ -82,7 +84,11 @@ export function DraftCompliancePanel({ invoice, issuers, findings }: {
   return <section className="bf-card p-5 space-y-4">
     <div><h2 className="bf-section-title">Draft compliance</h2><p className="text-sm text-slate-500">Review details before assigning a final invoice number.</p></div>
     <Findings findings={findings} />
-    <p className="text-sm"><Link className="bf-link" href={`/clients/${invoice.clientId}`}>Client billing profile</Link> · <Link className="bf-link" href="/settings#legal-issuers">Legal issuer settings</Link></p>
+    <div className="flex flex-wrap gap-3 text-sm">
+      <Link className="bf-link" href={`/clients/${invoice.clientId}`}>Client billing profile</Link>
+      {invoice.contractId && <Link className="bf-link" href={`/contracts/${invoice.contractId}#invoice-terms`}>Contract issuer and terms</Link>}
+      <Link className="bf-link" href="/settings#legal-issuers">Legal issuer settings</Link>
+    </div>
     <form className="space-y-4" onSubmit={save}>
       <div className="grid gap-3 md:grid-cols-3">
         <label className="bf-field">Legal issuer
@@ -107,11 +113,8 @@ export function DraftCompliancePanel({ invoice, issuers, findings }: {
             <option value="">To confirm</option><option value="Services">Services</option><option value="Goods">Goods</option><option value="Mixed">Goods and services</option>
           </select>
         </label>
-        <label className="bf-field">Customer purchase order
-          <select name="purchaseOrderRequired" className="bf-select" defaultValue={invoice.purchaseOrderRequired == null ? "" : invoice.purchaseOrderRequired ? "yes" : "no"}>
-            <option value="">To confirm</option><option value="yes">Customer issued a PO</option><option value="no">No purchase order</option>
-          </select>
-        </label>
+        <label className="bf-field">Payment method <PaymentMethodSelect value={invoice.paymentMethod} inherit /></label>
+        <label className="bf-field">Purchase order applicability <PurchaseOrderSelect value={invoice.purchaseOrderRequired} inherit /></label>
         <label className="bf-field">Purchase order number<input name="purchaseOrder" className="bf-input" defaultValue={invoice.purchaseOrder ?? ""} /></label>
         <label className="bf-field">Separate delivery address<input name="deliveryAddress" className="bf-input" defaultValue={invoice.deliveryAddress ?? ""} /></label>
         <label className="bf-field">Early-payment terms<input name="earlyDiscount" className="bf-input" defaultValue={invoice.earlyDiscount ?? ""} placeholder="Issuer or contract terms" /></label>

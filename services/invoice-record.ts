@@ -1,7 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import db from "@/lib/db";
 import {
-  dateKey, frenchPaymentConditions, frenchPenaltyPeriod, invoiceVatLegend, isFrench, normalizeBillingPhone, registrationDigits, validateInvoice,
+  dateKey, frenchPaymentConditions, frenchPenaltyPeriod, invoiceVatLegend, isFrench, normalizeBillingPhone, registrationDigits, resolveVatTreatment, validSiret, validateInvoice,
 } from "@/lib/invoice-compliance";
 import { PdfService, type InvoicePdfData } from "./pdf.service";
 import { StorageService } from "./storage.service";
@@ -13,6 +13,26 @@ export const invoiceInclude = {
   _count: { select: { payments: true } },
 } satisfies Prisma.InvoiceInclude;
 export type InvoiceRecord = Prisma.InvoiceGetPayload<{ include: typeof invoiceInclude }>;
+
+export async function resolveDraftIssuer(
+  tx: Prisma.TransactionClient, issuerId: string | null | undefined, contract: { issuerId: string | null } | null,
+  client: { country: string | null }, allowDefault: boolean,
+) {
+  if (issuerId && contract?.issuerId && issuerId !== contract.issuerId) {
+    throw new Error("Choose the issuer named on this contract, or review the contract’s issuer association.");
+  }
+  const selected = issuerId ?? contract?.issuerId;
+  if (selected) {
+    const issuer = await tx.invoiceIssuer.findUnique({ where: { id: selected } });
+    if (!issuer) throw new Error("Choose a configured legal issuer.");
+    return issuer;
+  }
+  // An unassigned contract needs its own review, even when a standalone default exists.
+  if (contract || !allowDefault || !isFrench(client.country)) return null;
+  const settings = await tx.companySettings.findFirst({ orderBy: { id: "asc" }, select: { defaultIssuer: true } });
+  const issuer = settings?.defaultIssuer;
+  return issuer && isFrench(issuer.country) ? issuer : null;
+}
 
 export function isDraft(invoice: { status: string; issuedAt?: Date | null; source?: string | null; _count?: { payments: number } }) {
   return invoice.status === "Draft" && !invoice.issuedAt && !invoice._count?.payments;
@@ -33,12 +53,28 @@ export async function invoiceTransaction<T>(work: (transaction: InvoiceTransacti
 }
 
 export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, record: InvoiceRecord, actualIssueDate?: string) {
-  const { issuer, client, contract, items } = record;
+  const { client, contract, items } = record;
+  const issuer = record.issuer ?? (contract?.issuerId ? await tx.invoiceIssuer.findUnique({ where: { id: contract.issuerId } }) : null);
+  const invoiceReference = record.purchaseOrder?.trim();
+  const contractReference = contract?.purchaseOrderRequired === false ? null : contract?.purchaseOrder?.trim();
+  const purchaseOrderRequired = record.purchaseOrderRequired ?? (invoiceReference ? true : undefined) ??
+    contract?.purchaseOrderRequired ?? (contractReference ? true : undefined) ?? client.purchaseOrderRequired;
+  const purchaseOrder = purchaseOrderRequired === false ? null : invoiceReference || contractReference || null;
+  const contractRateConflict = record.latePenaltyRate != null && (
+    (contract?.latePenaltyRate != null && contract.latePenaltyRate !== record.latePenaltyRate) ||
+    (contract?.latePenaltyBasis != null && contract.latePenaltyBasis !== "Fixed")
+  );
   const invoice = {
     ...record,
-    purchaseOrder: record.purchaseOrder ?? contract?.purchaseOrder,
+    purchaseOrder,
+    purchaseOrderRequired,
+    paymentMethod: record.paymentMethod ?? contract?.paymentMethod ?? issuer?.paymentMethod ?? (issuer?.iban ? "BankTransfer" : null),
     earlyDiscount: record.earlyDiscount ?? contract?.earlyDiscount,
     latePenaltyRate: record.latePenaltyRate ?? contract?.latePenaltyRate,
+    latePenaltyBasis: contractRateConflict || (contract && !contract.issuerId && !contract.latePenaltyBasis)
+      ? "RequiresReview" : contract?.latePenaltyBasis,
+    vatTreatment: resolveVatTreatment(record.vatTreatment, record.vatNotice) ?? contract?.vatTreatment ?? issuer?.defaultVatTreatment,
+    operationType: record.operationType ?? (contract ? "Services" : null),
   };
   const draft = record.status === "Draft";
   const issueDay = dateKey(invoice.issueDate);
@@ -48,7 +84,7 @@ export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, recor
   const payment = issuer && isFrench(issuer.country) && client.customerType === "Business" ? frenchPaymentConditions(invoice, issuer, penalty) : null;
   const assignedClient = {
     ...client,
-    siren: registrationDigits(client.siren) || (isFrench(client.country) ? registrationDigits(client.siret).slice(0, 9) : null),
+    siren: registrationDigits(client.siren) || (isFrench(client.country) && validSiret(client.siret) ? registrationDigits(client.siret).slice(0, 9) : null),
     siret: registrationDigits(client.siret),
     phone: normalizeBillingPhone(client.phone, client.country),
   };
@@ -58,7 +94,7 @@ export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, recor
   } else if (contract?.issuerId && contract.issuerId !== issuer?.id) {
     findings.push({ code: "contract_issuer", message: "Use the legal entity named on the contract.", severity: "Error" });
   }
-  if (contract?.latePenaltyRate != null && record.latePenaltyRate != null && contract.latePenaltyRate !== record.latePenaltyRate) {
+  if (contractRateConflict) {
     findings.push({ code: "contract_penalty_conflict", message: "The invoice late-payment rate conflicts with the contract. Verify the agreed clause.", severity: "Review" });
   }
   const data: InvoicePdfData = {
@@ -68,7 +104,8 @@ export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, recor
       status: invoice.status, kind: invoice.kind, notes: invoice.notes, billingPeriodStart: invoice.billingPeriodStart,
       billingPeriodEnd: invoice.billingPeriodEnd, serviceDate: invoice.serviceDate, advancePaymentDate: invoice.advancePaymentDate,
       deliveryAddress: invoice.deliveryAddress, operationType: invoice.operationType, purchaseOrder: invoice.purchaseOrder,
-      showUnitPrice: draft ? invoice.showUnitPrice : true,
+      paymentMethod: invoice.paymentMethod,
+      showUnitPrice: draft && !isFrench(issuer?.country) ? invoice.showUnitPrice : true,
     },
     company: issuer ? {
       companyName: issuer.companyName, legalName: issuer.legalName, legalForm: issuer.legalForm, country: issuer.country,
@@ -89,7 +126,7 @@ export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, recor
       conditions: [...(payment?.conditions ?? []), ...(invoice.vatOnDebits ? ["Option pour le paiement de la taxe d’après les débits"] : [])],
     },
   };
-  return { data, findings, payment, vatTreatment: invoice.vatTreatment, clientType: client.customerType };
+  return { data, findings, payment, issuerId: issuer?.id, vatTreatment: invoice.vatTreatment, clientType: client.customerType };
 }
 
 export async function persistInvoicePdf(record: InvoiceRecord, data: InvoicePdfData, { tx, trackFile }: InvoiceTransaction) {
