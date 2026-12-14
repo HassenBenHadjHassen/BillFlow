@@ -3,7 +3,8 @@ import { ContractService } from "@/services/contract.service";
 import { InvoiceBuilder } from "@/components/invoices/invoice-builder";
 import { InvoiceForm } from "@/components/invoices/invoice-form";
 import { SettingsService } from "@/services/settings.service";
-import { format } from "date-fns";
+import { frenchDate } from "@/lib/invoice-compliance";
+import db from "@/lib/db";
 import { getSession } from "@/lib/auth";
 import { redirect } from "next/navigation";
 
@@ -23,10 +24,11 @@ export default async function NewInvoicePage({
 }) {
   if (!await getSession()) redirect("/login");
   const { clientId, contractId, amount, periodStart, periodEnd, mode } = await searchParams;
-  const [clients, contracts, company] = await Promise.all([
+  const [clients, contracts, company, issuers] = await Promise.all([
     ClientService.getClients(),
     ContractService.getContracts(),
     mode === "import" ? null : SettingsService.getCompanySettings(),
+    db.invoiceIssuer.findMany({ orderBy: { legalName: "asc" } }),
   ]);
 
   const initialAmount = amount?.trim() && Number.isFinite(Number(amount)) && Number(amount) >= 0 ? Number(amount) : undefined;
@@ -46,11 +48,12 @@ export default async function NewInvoicePage({
   return (
     <InvoiceBuilder
       clients={clients}
-      contracts={contracts.map(({ id, clientId, title, contractNumber, currency, paymentTerms, amount }) => ({
-        id, clientId, title, contractNumber, currency, paymentTerms, amount,
+      contracts={contracts.map(({ id, clientId, title, contractNumber, currency, paymentTerms, amount, issuerId }) => ({
+        id, clientId, title, contractNumber, currency, paymentTerms, amount, issuerId,
       }))}
       company={company}
-      today={format(new Date(), "yyyy-MM-dd")}
+      issuers={issuers}
+      today={frenchDate()}
       importHref={"/invoices/new?" + importParams}
       {...initial}
     />

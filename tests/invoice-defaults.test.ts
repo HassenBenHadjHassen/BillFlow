@@ -15,20 +15,20 @@ describe("Invoice naming and zero VAT", () => {
     expect(INVOICE_TAX_RATE).toBe(0);
   });
 
-  it("records zero VAT and the correct paid amount even with stale tax input", async () => {
+  it("preserves the VAT and received amount from an imported invoice", async () => {
     const client = await db.client.create({ data: { companyName: "Taxfree Upload", email: "taxfree-upload@example.com" } });
-    const invoice = await InvoiceService.saveInvoiceWithFile({ invoiceNumber: `UPLOAD-${Date.now()}`, clientId: client.id, issueDate: "2026-11-03", dueDate: "2026-12-03", currency: "EUR", subtotal: 150, taxRate: 20, taxAmount: 30, total: 180, status: "Paid" });
+    const invoice = await InvoiceService.saveInvoiceWithFile({ invoiceNumber: `UPLOAD-${Date.now()}`, clientId: client.id, issueDate: "2026-11-03", dueDate: "2026-12-03", currency: "EUR", subtotal: 150, taxRate: 20, taxAmount: 30, total: 180, status: "Paid", paymentDate: "2026-11-30" });
     const saved = await db.invoice.findUniqueOrThrow({ where: { id: invoice.id }, include: { payments: true } });
-    expect(saved.taxRate).toBe(0);
-    expect(saved.taxAmount).toBe(0);
-    expect(saved.total).toBe(150);
-    expect(saved.payments[0].amount).toBe(150);
+    expect(saved.taxRate).toBe(20);
+    expect(saved.taxAmount).toBe(30);
+    expect(saved.total).toBe(180);
+    expect(saved.payments[0].amount).toBe(180);
   });
 
   it("generates a named invoice and line items without VAT", async () => {
     const client = await db.client.create({ data: { companyName: "Alizée Consulting", email: "alizee-test@example.com" } });
     const invoice = await InvoiceService.createInvoice({ clientId: client.id, issueDate: "2026-11-03", dueDate: "2026-12-03", currency: "EUR", items: [{ description: "Consulting", quantity: 2, unitPrice: 125, taxRate: 20 }] });
-    expect(invoice.invoiceNumber).toBe(formatInvoiceNumber(client.companyName));
+    expect(invoice.invoiceNumber).toBe("F20261103-ALIZEE");
     expect(invoice.taxRate).toBe(0);
     expect(invoice.taxAmount).toBe(0);
     expect(invoice.total).toBe(250);
@@ -44,7 +44,8 @@ describe("Invoice naming and zero VAT", () => {
     const result = await RecurringBillingService.generateInvoice(contract.recurringBilling!.id, true);
     expect(result.generated).toBe(true);
     const invoice = await db.invoice.findUniqueOrThrow({ where: { id: result.invoiceId } });
-    expect(invoice.invoiceNumber).toBe(formatInvoiceNumber(client.companyName));
+    expect(invoice.invoiceNumber).toMatch(/^F\d{8}-RECURRING$/);
+    expect(invoice.status).toBe("Draft");
     expect(invoice.total).toBe(100);
     expect(invoice.taxRate).toBe(0);
     expect(invoice.taxAmount).toBe(0);
@@ -66,7 +67,7 @@ describe("Invoice naming and zero VAT", () => {
       ],
     };
     const first = await InvoiceService.createInvoice(data);
-    const second = await InvoiceService.createInvoice(data, { autoSend: true });
+    const second = await InvoiceService.createInvoice(data);
     expect(second.invoiceNumber).toBe(first.invoiceNumber + "-2");
     expect(first.total).toBe(81.33);
 

@@ -1,7 +1,7 @@
 import fs from "fs/promises";
 import path from "path";
 
-const LOCAL_STORAGE_DIR = path.resolve(process.cwd(), "storage");
+const LOCAL_STORAGE_DIR = path.resolve(process.cwd(), process.env.STORAGE_DIR || "storage");
 
 export const MAX_FILE_SIZE = 25 * 1024 * 1024; // 25 MB
 

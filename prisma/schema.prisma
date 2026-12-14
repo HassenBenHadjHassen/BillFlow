@@ -84,6 +84,9 @@ model Client {
   city        String?
   postalCode  String?
   country     String?    @default("France")
+  customerType String?   // Business, Consumer
+  siren       String?
+  billingAddress String?
   vatNumber   String?
   siret       String?
   notes       String?
@@ -104,6 +107,13 @@ model Contract {
   id                 String            @id @default(cuid())
   clientId           String
   client             Client            @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  issuerId           String?
+  issuer             InvoiceIssuer?    @relation(fields: [issuerId], references: [id], onDelete: Restrict)
+  vatTreatment       String?
+  invoiceTaxRate     Float?
+  earlyDiscount      String?
+  latePenaltyRate    Float?
+  purchaseOrder      String?
   title              String
   contractNumber     String            @unique
   description        String?
@@ -160,6 +170,29 @@ model Invoice {
   contractId         String?
   contract           Contract?     @relation(fields: [contractId], references: [id], onDelete: SetNull)
   invoiceNumber      String        @unique
+  draftReference     String?
+  issuerId           String?
+  issuer             InvoiceIssuer? @relation(fields: [issuerId], references: [id], onDelete: Restrict)
+  issuedAt           DateTime?
+  sentAt             DateTime?
+  sequenceNumber     Int?
+  legalSnapshot      String?
+  pdfSha256          String?
+  kind               String        @default("Invoice") // Invoice, Replacement, CreditNote
+  correctionRootId   String?
+  correctionRoot     Invoice?      @relation("InvoiceCorrectionRoot", fields: [correctionRootId], references: [id], onDelete: Restrict)
+  correctionDocuments Invoice[]    @relation("InvoiceCorrectionRoot")
+  source             String?       // Generated, Imported
+  vatTreatment       String?
+  serviceDate        DateTime?
+  advancePaymentDate DateTime?
+  purchaseOrder      String?
+  purchaseOrderRequired Boolean?
+  operationType      String?
+  deliveryAddress    String?
+  vatOnDebits        Boolean?
+  earlyDiscount      String?
+  latePenaltyRate    Float?
   issueDate          DateTime
   dueDate            DateTime
   currency           String        @default("EUR")
@@ -182,6 +215,12 @@ model Invoice {
   items              InvoiceItem[]
   payments           Payment[]
   documents          Document[]
+  corrections        InvoiceCorrection[] @relation("CorrectedInvoice")
+  replacementFor     InvoiceCorrection?  @relation("ReplacementInvoice")
+  creditFor          InvoiceCorrection?  @relation("CorrectionCreditNote")
+
+  @@unique([issuerId, sequenceNumber])
+  @@index([correctionRootId])
 
   @@index([clientId])
   @@index([contractId])
@@ -199,6 +238,7 @@ model InvoiceItem {
   description String
   quantity    Float    @default(1)
   unitPrice   Float    @default(0)
+  discount    Float    @default(0)
   taxRate     Float    @default(20)
   total       Float    @default(0)
   position    Int      @default(0)
@@ -275,4 +315,74 @@ model CompanySettings {
   invoicePrefix       String   @default("INV")
   invoiceNotes        String?  @default("Thank you for your business. Payment is due within 30 days.")
   updatedAt           DateTime @updatedAt
+}
+
+model InvoiceIssuer {
+  id              String   @id @default(cuid())
+  legalName       String
+  legalForm       String
+  companyName     String
+  country         String
+  address         String?
+  billingAddress  String?
+  city            String?
+  postalCode      String?
+  siren           String?  @unique
+  siret           String?
+  vatNumber       String?
+  registration    String?
+  shareCapital    String?
+  email           String?
+  phone           String?
+  logo            String?
+  bankName        String?
+  iban            String?
+  bic             String?
+  businessSize    String?
+  earlyDiscount   String?
+  latePenaltyRate Float?
+  sequencePrefix  String   @unique
+  sequenceNumber  Int      @default(0)
+  lastIssueDate   DateTime?
+  cutoverApprovedAt DateTime?
+  cutoverReason   String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  contracts       Contract[]
+  invoices        Invoice[]
+}
+
+model InvoicePenaltyPeriod {
+  startsOn       DateTime @id
+  ecbRate        Float
+  legalRate      Float
+  sourceUrl      String
+}
+
+model InvoiceCorrection {
+  id             String   @id @default(cuid())
+  originalId     String   @unique
+  original       Invoice  @relation("CorrectedInvoice", fields: [originalId], references: [id], onDelete: Restrict)
+  replacementId  String   @unique
+  replacement    Invoice  @relation("ReplacementInvoice", fields: [replacementId], references: [id], onDelete: Restrict)
+  creditNoteId   String?  @unique
+  creditNote     Invoice? @relation("CorrectionCreditNote", fields: [creditNoteId], references: [id], onDelete: Restrict)
+  reason         String
+  approvedBy     String
+  paymentEvidence String
+  createdAt      DateTime @default(now())
+}
+
+model InvoiceCorrectionApproval {
+  id            String   @id @default(cuid())
+  originalId    String
+  draftId       String
+  fingerprint   String
+  reason        String
+  approvedBy    String
+  createdAt     DateTime @default(now())
+  consumedAt    DateTime?
+
+  @@index([originalId, draftId])
 }

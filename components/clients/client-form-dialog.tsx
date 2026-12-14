@@ -31,6 +31,9 @@ export function ClientFormDialog({ open, onOpenChange, client }: ClientFormDialo
   const [country, setCountry] = React.useState("France");
   const [vatNumber, setVatNumber] = React.useState("");
   const [siret, setSiret] = React.useState("");
+  const [siren, setSiren] = React.useState("");
+  const [customerType, setCustomerType] = React.useState<"Business" | "Consumer" | "Public" | "">("");
+  const [billingAddress, setBillingAddress] = React.useState("");
   const [notes, setNotes] = React.useState("");
 
   React.useEffect(() => {
@@ -45,6 +48,9 @@ export function ClientFormDialog({ open, onOpenChange, client }: ClientFormDialo
       setCountry(client.country || "France");
       setVatNumber(client.vatNumber || "");
       setSiret(client.siret || "");
+      setSiren(client.siren || "");
+      setCustomerType(client.customerType === "Business" || client.customerType === "Consumer" || client.customerType === "Public" ? client.customerType : "");
+      setBillingAddress(client.billingAddress || "");
       setNotes(client.notes || "");
     } else {
       setCompanyName("");
@@ -57,6 +63,9 @@ export function ClientFormDialog({ open, onOpenChange, client }: ClientFormDialo
       setCountry("France");
       setVatNumber("");
       setSiret("");
+      setSiren("");
+      setCustomerType("");
+      setBillingAddress("");
       setNotes("");
     }
     setError(null);
@@ -78,6 +87,9 @@ export function ClientFormDialog({ open, onOpenChange, client }: ClientFormDialo
       country: country || "France",
       vatNumber: vatNumber || null,
       siret: siret || null,
+      siren: siren || null,
+      customerType: customerType || null,
+      billingAddress: billingAddress || null,
       notes: notes || null,
     };
 
@@ -200,6 +212,17 @@ export function ClientFormDialog({ open, onOpenChange, client }: ClientFormDialo
             />
           </div>
 
+          <div className="space-y-1">
+            <label htmlFor="client-legal-type" className="bf-label">Customer type</label>
+            <select id="client-legal-type" className="bf-select" value={customerType} onChange={(event) => {
+              const value = event.target.value;
+              setCustomerType(value === "Business" || value === "Consumer" || value === "Public" ? value : "");
+            }}>
+              <option value="">To confirm</option><option value="Business">Business</option><option value="Consumer">Consumer</option><option value="Public">Public body</option>
+            </select>
+          </div>
+          <label className="bf-field">SIREN <Input value={siren} onChange={(event) => setSiren(event.target.value)} /></label>
+          <label className="bf-field sm:col-span-2">Separate billing address <Input value={billingAddress} onChange={(event) => setBillingAddress(event.target.value)} /></label>
           <div className="space-y-1">
             <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">VAT Number</label>
             <Input

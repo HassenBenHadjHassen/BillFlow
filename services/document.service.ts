@@ -1,4 +1,6 @@
 import db from "@/lib/db";
+import { randomUUID } from "node:crypto";
+import { isDraft } from "./invoice-record";
 import { StorageService } from "./storage.service";
 
 export class DocumentService {
@@ -81,7 +83,7 @@ export class DocumentService {
       fileBuffer,
       fileName,
       mimeType,
-      folder
+      `${folder}/${randomUUID()}`
     );
 
     transaction?.trackFile(storedFile.storagePath);
@@ -108,15 +110,15 @@ export class DocumentService {
   }
 
   static async deleteDocument(id: string) {
-    const doc = await db.document.findUnique({ where: { id } });
-    if (!doc) throw new Error("Document not found");
-
-    if (doc.storagePath) {
-      await StorageService.deleteFile(doc.storagePath);
-    }
-
-    return db.document.delete({
-      where: { id },
+    const doc = await db.$transaction(async (tx) => {
+      const document = await tx.document.findUniqueOrThrow({ where: { id }, include: { invoice: true } });
+      if (document.type === "Invoice" || (document.invoice && !isDraft(document.invoice))) {
+        throw new Error("Invoice evidence is retained in the document vault.");
+      }
+      if (await tx.invoice.findFirst({ where: { pdfUrl: document.fileUrl } })) throw new Error("This document is linked as an invoice PDF.");
+      return tx.document.delete({ where: { id } });
     });
+    await StorageService.deleteFile(doc.storagePath);
+    return doc;
   }
 }

@@ -1,7 +1,9 @@
 import db from "@/lib/db";
 import { addMonths, addYears, subDays, startOfDay, endOfDay } from "date-fns";
 import { INVOICE_TAX_RATE } from "@/lib/invoice";
+import { dateKey, frenchDate } from "@/lib/invoice-compliance";
 import { InvoiceService } from "./invoice.service";
+import { invoiceTransaction } from "./invoice-record";
 
 export interface RecurringGenerationResult {
   generated: boolean;
@@ -109,78 +111,70 @@ export class RecurringBillingService {
       return { generated: false, reason: "Contract end date has passed. Recurring billing deactivated." };
     }
 
-    // IDEMPOTENCY CHECK:
-    // Check whether an invoice already exists for this contract and billing period
-    const existingInvoice = await db.invoice.findFirst({
-      where: {
-        contractId: contract.id,
-        billingPeriodStart: {
-          gte: startOfDay(periodStart),
-          lte: endOfDay(periodStart),
-        },
-        billingPeriodEnd: {
-          gte: startOfDay(periodEnd),
-          lte: endOfDay(periodEnd),
-        },
-      },
-    });
-
-    if (existingInvoice) {
-      // Advance nextInvoiceDate if stuck to avoid repeated warnings
-      if (new Date(config.nextInvoiceDate) <= now) {
-        await db.recurringBilling.update({
-          where: { id: config.id },
-          data: {
-            lastInvoiceDate: existingInvoice.issueDate,
-            nextInvoiceDate: nextDate,
+    return invoiceTransaction(async (transaction) => {
+      const { tx } = transaction;
+      const claimed = await tx.recurringBilling.updateMany({
+        where: { id: config.id, active: true, nextInvoiceDate: config.nextInvoiceDate },
+        data: { lastInvoiceDate: periodStart, nextInvoiceDate: nextDate },
+      });
+      const existingInvoice = await tx.invoice.findFirst({
+        where: {
+          contractId: contract.id,
+          correctionRootId: null,
+          billingPeriodStart: {
+            gte: startOfDay(periodStart),
+            lte: endOfDay(periodStart),
           },
-        });
-      }
-      return {
-        generated: false,
-        invoiceId: existingInvoice.id,
-        invoiceNumber: existingInvoice.invoiceNumber,
-        reason: `Invoice already exists for period (${existingInvoice.invoiceNumber})`,
-      };
-    }
-
-    // Calculate due date based on payment terms
-    const dueDate = addMonths(periodStart, 1);
-
-    // Create the invoice
-    const invoice = await InvoiceService.createInvoice({
-      clientId: contract.clientId,
-      contractId: contract.id,
-      issueDate: periodStart.toISOString(),
-      dueDate: dueDate.toISOString(),
-      currency: config.currency,
-      billingPeriodStart: periodStart.toISOString(),
-      billingPeriodEnd: periodEnd.toISOString(),
-      notes: `Recurring billing for ${config.frequency.toLowerCase()} period: ${contract.title}`,
-      items: [
-        {
-          description: `${contract.title} - ${config.frequency} fee`,
-          quantity: 1,
-          unitPrice: config.amount,
-          taxRate: INVOICE_TAX_RATE,
+          billingPeriodEnd: {
+            gte: startOfDay(periodEnd),
+            lte: endOfDay(periodEnd),
+          },
         },
-      ],
-    }, { autoSend: true });
+      });
 
-    // Advance nextInvoiceDate and record lastInvoiceDate
-    await db.recurringBilling.update({
-      where: { id: config.id },
-      data: {
-        lastInvoiceDate: periodStart,
-        nextInvoiceDate: nextDate,
-      },
+      if (existingInvoice) {
+        return {
+          generated: false,
+          invoiceId: existingInvoice.id,
+          invoiceNumber: existingInvoice.invoiceNumber,
+          reason: `Invoice already exists for period (${existingInvoice.invoiceNumber})`,
+        };
+      }
+      if (!claimed.count) return { generated: false, reason: "The billing schedule changed. Reload before generating another draft." };
+
+      const issueDate = [frenchDate(now), dateKey(periodEnd)].sort()[1];
+      const dueDate = new Date(issueDate);
+      dueDate.setUTCDate(dueDate.getUTCDate() + contract.paymentTerms);
+
+      // Create the invoice
+      const invoice = await InvoiceService.createInvoice({
+        clientId: contract.clientId,
+        contractId: contract.id,
+        issuerId: contract.issuerId,
+        issueDate,
+        dueDate: dueDate.toISOString(),
+        currency: config.currency,
+        billingPeriodStart: periodStart.toISOString(),
+        billingPeriodEnd: periodEnd.toISOString(),
+        notes: `Recurring billing for ${config.frequency.toLowerCase()} period: ${contract.title}`,
+        operationType: "Services",
+        purchaseOrder: contract.purchaseOrder,
+        items: [
+          {
+            description: `${contract.title} - ${config.frequency} fee`,
+            quantity: 1,
+            unitPrice: config.amount,
+            taxRate: contract.invoiceTaxRate ?? INVOICE_TAX_RATE,
+          },
+        ],
+      }, { transaction });
+
+      return {
+        generated: true,
+        invoiceId: invoice.id,
+        invoiceNumber: invoice.invoiceNumber,
+      };
     });
-
-    return {
-      generated: true,
-      invoiceId: invoice.id,
-      invoiceNumber: invoice.invoiceNumber,
-    };
   }
 
   /**

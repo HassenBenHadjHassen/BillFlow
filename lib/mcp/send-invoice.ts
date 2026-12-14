@@ -1,7 +1,7 @@
 import db from "@/lib/db";
 import { MAX_FILE_SIZE, StorageService } from "@/services/storage.service";
 import { getInvoiceMailer } from "@/services/invoice-mail.service";
-import { PdfService } from "@/services/pdf.service";
+import { createHash } from "node:crypto";
 import { BillFlowActionError, operationId, operationResult, requestHash } from "./mutations";
 
 type Delivery = { invoiceId: string; invoiceNumber: string; recipient: string; sentAt: string; status: string };
@@ -19,32 +19,26 @@ export async function sendInvoice(invoiceId: string, recipientEmail: string) {
 
   const details = await db.$transaction(async (tx) => {
     await tx.mcpOperation.create({ data: { id, requestHash: hash } });
-    const invoice = await tx.invoice.findUnique({ where: { id: invoiceId }, include: {
-      client: true, contract: true, items: { orderBy: [{ position: "asc" }, { createdAt: "asc" }] },
-    } });
-    if (!invoice || invoice.isArchived || invoice.status === "Cancelled" || invoice.client.isArchived) {
-      throw new BillFlowActionError("Choose an active invoice for an active client.");
+    const invoice = await tx.invoice.findUnique({ where: { id: invoiceId }, include: { client: true } });
+    if (!invoice || invoice.isArchived || ["Draft", "Cancelled", "Superseded"].includes(invoice.status) || invoice.client.isArchived ||
+        !invoice.issuedAt || !invoice.legalSnapshot || !invoice.pdfSha256 || !invoice.pdfUrl) {
+      throw new BillFlowActionError("Choose an issued invoice with its verified original PDF. Issue the draft in BillFlow first.");
     }
-    if (invoice.client.email.trim().toLowerCase() !== recipient) {
-      throw new BillFlowActionError("The confirmed recipient must match the email on the invoice’s client record.");
+    const snapshot = JSON.parse(invoice.legalSnapshot) as { pdf: { client: { email?: string }; company: { legalName: string } } };
+    if (snapshot.pdf.client.email?.trim().toLowerCase() !== recipient) {
+      throw new BillFlowActionError("The confirmed recipient must match the billing email recorded at issuance.");
     }
-    const company = await tx.companySettings.findFirst() || { companyName: "My Business" };
-    let pdf: Uint8Array;
-    if (invoice.pdfUrl) {
-      const attachment = await tx.document.findFirst({ where: { invoiceId, fileUrl: invoice.pdfUrl, type: "Invoice", isArchived: false } });
-      if (!attachment || attachment.fileSize > MAX_FILE_SIZE || attachment.mimeType !== "application/pdf") {
-        throw new BillFlowActionError("The invoice’s PDF is unavailable. Attach or regenerate the PDF in BillFlow first.");
-      }
-      pdf = await StorageService.getFileBuffer(attachment.storagePath).catch(() => {
-        throw new BillFlowActionError("The invoice’s PDF is missing from storage. Restore it in BillFlow first.");
-      });
-      if (pdf.byteLength > MAX_FILE_SIZE) throw new BillFlowActionError("The invoice PDF exceeds BillFlow’s attachment limit.");
-      StorageService.verifyMagicBytes(Buffer.from(pdf), ".pdf");
-    } else {
-      if (!invoice.items.length) throw new BillFlowActionError("Attach the original invoice PDF in BillFlow before emailing this imported invoice.");
-      pdf = await PdfService.generateInvoicePdf({ invoice, client: invoice.client, contract: invoice.contract, items: invoice.items, company });
+    const attachment = await tx.document.findFirst({ where: { invoiceId, fileUrl: invoice.pdfUrl, type: "Invoice", isArchived: false } });
+    if (!attachment || attachment.fileSize > MAX_FILE_SIZE || attachment.mimeType !== "application/pdf") {
+      throw new BillFlowActionError("The original invoice PDF is unavailable.");
     }
-    return { invoice, pdf, senderName: company.companyName };
+    const pdf = await StorageService.getFileBuffer(attachment.storagePath).catch(() => {
+      throw new BillFlowActionError("The original PDF is missing from storage.");
+    });
+    if (pdf.byteLength > MAX_FILE_SIZE || createHash("sha256").update(pdf).digest("hex") !== invoice.pdfSha256) {
+      throw new BillFlowActionError("The stored file differs from the original invoice PDF.");
+    }
+    return { invoice, pdf, senderName: snapshot.pdf.company.legalName };
   }, { timeout: 15_000 }).catch(async (error: unknown) => {
     const saved = await db.mcpOperation.findUnique({ where: { id } });
     if (saved) return { delivery: operationResult<Delivery>(saved, hash) };
@@ -67,7 +61,9 @@ export async function sendInvoice(invoiceId: string, recipientEmail: string) {
 
   try {
     return await db.$transaction(async (tx) => {
-      await tx.invoice.updateMany({ where: { id: invoiceId, status: "Draft", isArchived: false }, data: { status: "Sent" } });
+      const sentAt = new Date();
+      await tx.invoice.updateMany({ where: { id: invoiceId, status: "Issued", isArchived: false }, data: { status: "Sent" } });
+      await tx.invoice.update({ where: { id: invoiceId }, data: { sentAt } });
       const latest = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, select: { status: true } });
       const delivery = { invoiceId, invoiceNumber: invoice.invoiceNumber, recipient, sentAt: new Date().toISOString(), status: latest.status };
       await tx.mcpOperation.update({ where: { id }, data: { result: JSON.stringify(delivery) } });

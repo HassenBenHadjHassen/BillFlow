@@ -14,15 +14,15 @@ export function roundMoney(amount: number): number {
 /**
  * Calculates item total based on quantity, unit price, and tax rate
  */
-export function calculateItemTotal(quantity: number, unitPrice: number): number {
-  return roundMoney(quantity * unitPrice);
+export function calculateItemTotal(quantity: number, unitPrice: number, discount = 0): number {
+  return roundMoney(quantity * unitPrice - discount);
 }
 
 /**
  * Calculates invoice totals from an array of items
  */
 export function calculateInvoiceTotals(
-  items: Array<{ quantity: number; unitPrice: number; taxRate: number }>
+  items: Array<{ quantity: number; unitPrice: number; taxRate: number; discount?: number }>
 ): {
   subtotal: number;
   taxAmount: number;
@@ -32,7 +32,7 @@ export function calculateInvoiceTotals(
   let taxAmount = 0;
 
   for (const item of items) {
-    const itemTotal = calculateItemTotal(item.quantity, item.unitPrice);
+    const itemTotal = calculateItemTotal(item.quantity, item.unitPrice, item.discount);
     subtotal += itemTotal;
     const itemTax = roundMoney((itemTotal * item.taxRate) / 100);
     taxAmount += itemTax;
@@ -56,7 +56,7 @@ export function calculateInvoicePaymentStatus(
 ): {
   amountPaid: number;
   remainingBalance: number;
-  status: 'Draft' | 'Sent' | 'PartiallyPaid' | 'Paid' | 'Overdue' | 'Cancelled';
+  status: 'Draft' | 'Issued' | 'Sent' | 'PartiallyPaid' | 'Paid' | 'Overdue' | 'Cancelled' | 'Superseded';
 } {
   const roundedTotal = roundMoney(total);
   const roundedPaid = roundMoney(paidAmount);
@@ -69,6 +69,7 @@ export function calculateInvoicePaymentStatus(
       status: 'Cancelled',
     };
   }
+  if (currentStatus === 'Superseded') return { amountPaid: roundedPaid, remainingBalance: 0, status: 'Superseded' };
 
   if (currentStatus === 'Draft' && roundedPaid === 0) {
     return {
@@ -107,7 +108,7 @@ export function calculateInvoicePaymentStatus(
   return {
     amountPaid: roundedPaid,
     remainingBalance,
-    status: 'Sent',
+    status: currentStatus === 'Issued' ? 'Issued' : 'Sent',
   };
 }
 

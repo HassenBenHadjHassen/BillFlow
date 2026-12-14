@@ -1,0 +1,111 @@
+"use client";
+
+import { useState, type FormEvent } from "react";
+import { useRouter } from "next/navigation";
+import type { InvoiceIssuer, InvoicePenaltyPeriod } from "@prisma/client";
+import { approveCutoverAction, saveIssuerAction, savePenaltyPeriodAction } from "@/actions/invoice-compliance.actions";
+import { dateKey, verifiedPenaltyPeriods } from "@/lib/invoice-compliance";
+
+const textFields = {
+  legalName: "Legal name", legalForm: "Legal form (EI for an entrepreneur individuel)", companyName: "Commercial name",
+  country: "Country", address: "Street address", postalCode: "Postal code", city: "City", billingAddress: "Separate billing address",
+  siren: "SIREN", siret: "SIRET", vatNumber: "VAT number", registration: "Company registration details", shareCapital: "Share capital",
+  email: "Billing email", phone: "Phone", bankName: "Bank", iban: "IBAN", bic: "BIC", earlyDiscount: "Early-payment terms (néant if none)",
+  sequencePrefix: "Unique invoice series prefix",
+} as const;
+
+export function InvoiceComplianceSettings({ issuers, periods }: { issuers: InvoiceIssuer[]; periods: InvoicePenaltyPeriod[] }) {
+  const router = useRouter();
+  const [selected, setSelected] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const issuer = issuers.find(({ id }) => id === selected);
+  async function submit(event: FormEvent<HTMLFormElement>, run: (values: FormData) => Promise<{ success: boolean; error?: string; id?: string }>, message: string) {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    setBusy(true);
+    try {
+      const result = await run(values);
+      setFeedback(result.success ? message : result.error ?? "Unable to save.");
+      if (result.success) {
+        if (result.id) setSelected(result.id);
+        router.refresh();
+      }
+    } finally { setBusy(false); }
+  }
+  return (
+    <section className="bf-card p-6 space-y-5" id="legal-issuers">
+      <div>
+        <h2 className="bf-section-title">Legal issuers and payment rates</h2>
+        <p className="text-sm text-slate-500">Each issuer has its own legal details, bank details and numbering sequence.</p>
+      </div>
+      <label className="bf-field">Issuer
+        <select className="bf-select" value={selected} onChange={(event) => { setSelected(event.target.value); setFeedback(""); }}>
+          <option value="">Add an issuer</option>
+          {issuers.map(({ id, legalName }) => <option key={id} value={id}>{legalName}</option>)}
+        </select>
+      </label>
+      <form key={selected} className="space-y-4" onSubmit={(event) => submit(event, (values) => saveIssuerAction(issuer?.id ?? null, {
+        ...Object.fromEntries(values), businessSize: values.get("businessSize") || null,
+        latePenaltyRate: values.get("latePenaltyRate") ? Number(values.get("latePenaltyRate")) : null,
+      }), "Issuer profile saved.")}>
+        <div className="grid gap-3 md:grid-cols-3">
+          {Object.entries(textFields).map(([field, label]) => {
+            const name = field as keyof typeof textFields;
+            return <label className="bf-field" key={name}>{label}
+              <input className="bf-input" name={name} defaultValue={issuer?.[name] ?? (name === "country" ? "France" : "")}
+                required={["legalName", "legalForm", "country", "sequencePrefix"].includes(name)} />
+            </label>;
+          })}
+          <label className="bf-field">Business size
+            <select className="bf-select" name="businessSize" defaultValue={issuer?.businessSize ?? ""}>
+              <option value="">To confirm</option>
+              <option value="Micro">Micro-enterprise</option>
+              <option value="SME">Small or medium enterprise</option>
+              <option value="ETI">Mid-sized enterprise</option>
+              <option value="Large">Large enterprise</option>
+            </select>
+          </label>
+          <label className="bf-field">Agreed annual late rate (%)
+            <input className="bf-input" name="latePenaltyRate" type="number" step="0.01" min="0" max="100" defaultValue={issuer?.latePenaltyRate ?? ""} placeholder="ECB + 10 points when blank" />
+          </label>
+        </div>
+        <button className="bf-button-primary" disabled={busy}>Save issuer</button>
+      </form>
+      {issuer && !issuer.cutoverApprovedAt && (
+        <form key={issuer.id} className="space-y-3 border-t border-border pt-5" onSubmit={(event) => submit(event, (values) => approveCutoverAction(issuer.id, {
+          lastNumber: Number(values.get("lastNumber")), lastIssueDate: values.get("lastIssueDate") || null,
+          reason: values.get("reason"), confirmed: values.get("confirmed") === "on",
+        }), "Numbering cutover approved.")}>
+          <h3 className="font-semibold">Numbering cutover</h3>
+          <div className="grid gap-3 md:grid-cols-3">
+            <label className="bf-field">Last number in this series<input className="bf-input" type="number" min="0" name="lastNumber" defaultValue={0} required /></label>
+            <label className="bf-field">Last historical issue date<input className="bf-input" type="date" name="lastIssueDate" /></label>
+            <label className="bf-field">Register and series rationale<input className="bf-input" name="reason" minLength={15} required /></label>
+          </div>
+          <label className="flex items-start gap-2 text-sm"><input type="checkbox" name="confirmed" required />I reviewed the historical register and approved this issuer’s numbering cutover.</label>
+          <button className="bf-button-primary" disabled={busy}>Approve cutover</button>
+        </form>
+      )}
+      {issuer?.cutoverApprovedAt && <p className="text-sm">Approved series {issuer.sequencePrefix}. Last allocated number {issuer.sequenceNumber}.</p>}
+      <form className="space-y-3 border-t border-border pt-5" onSubmit={(event) => submit(event, (values) => savePenaltyPeriodAction({
+        startsOn: values.get("startsOn"), ecbRate: Number(values.get("ecbRate")), legalRate: Number(values.get("legalRate")), sourceUrl: values.get("sourceUrl"),
+      }), "Verified rate period added.")}>
+        <h3 className="font-semibold">French payment rate periods</h3>
+        <ul className="text-sm text-slate-500">
+          {[...periods, ...verifiedPenaltyPeriods.filter((verified) => !periods.some((saved) => dateKey(saved.startsOn) === dateKey(verified.startsOn)))].map((period) => (
+            <li key={dateKey(period.startsOn)}>{dateKey(period.startsOn)} · ECB {period.ecbRate}% · French legal rate {period.legalRate}%</li>
+          ))}
+        </ul>
+        <div className="grid gap-3 md:grid-cols-4">
+          <label className="bf-field">Semester starts<input className="bf-input" type="date" name="startsOn" required /></label>
+          <label className="bf-field">ECB refinancing rate (%)<input className="bf-input" type="number" step="0.01" name="ecbRate" required /></label>
+          <label className="bf-field">Professional legal rate (%)<input className="bf-input" type="number" step="0.01" min="0" name="legalRate" required /></label>
+          <label className="bf-field">Official source URL<input className="bf-input" type="url" name="sourceUrl" required /></label>
+        </div>
+        <button className="bf-button-primary" disabled={busy}>Add rate period</button>
+      </form>
+      <p role="status" className="text-sm">{feedback}</p>
+    </section>
+  );
+}

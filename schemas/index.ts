@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { getInvoiceLogo } from "@/lib/invoice";
+import { isFrench, registrationDigits, validSiren, validSiret, VAT_TREATMENTS } from "@/lib/invoice-compliance";
 
 export const LoginSchema = z.object({
   email: z.string().email("Please enter a valid email address"),
@@ -34,6 +35,9 @@ export const ClientSchema = z.object({
   country: z.string().default("France"),
   vatNumber: z.string().optional().nullable(),
   siret: z.string().optional().nullable(),
+  siren: z.string().optional().nullable(),
+  customerType: z.enum(["Business", "Consumer", "Public"]).optional().nullable(),
+  billingAddress: z.string().max(500).optional().nullable(),
   notes: z.string().optional().nullable(),
 });
 export type ClientInput = z.infer<typeof ClientSchema>;
@@ -49,7 +53,13 @@ export const ContractSchema = z.object({
   amount: z.coerce.number().min(0, "Amount must be greater than or equal to 0"),
   currency: z.string().default("EUR"),
   billingFrequency: z.enum(["One-time", "Monthly", "Quarterly", "Yearly"]).default("Monthly"),
-  paymentTerms: z.coerce.number().int().default(30),
+  paymentTerms: z.coerce.number().int().min(0).default(30),
+  issuerId: z.string().optional().nullable(),
+  vatTreatment: z.enum(VAT_TREATMENTS).optional().nullable(),
+  invoiceTaxRate: z.number().finite().min(0).max(100).optional().nullable(),
+  earlyDiscount: z.string().max(1000).optional().nullable(),
+  latePenaltyRate: z.number().finite().min(0).max(100).optional().nullable(),
+  purchaseOrder: z.string().max(120).optional().nullable(),
   status: z.enum(["Draft", "Active", "ExpiringSoon", "Expired", "Terminated"]).default("Active"),
   signedDate: z.string().optional().nullable(),
   notes: z.string().optional().nullable(),
@@ -77,7 +87,8 @@ export const InvoiceItemSchema = z.object({
   description: z.string().trim().min(1, "Line item description is required").max(2000),
   quantity: z.coerce.number().finite().min(0.01, "Quantity must be greater than 0"),
   unitPrice: z.coerce.number().finite().min(0, "Unit price must be at least 0"),
-  taxRate: z.coerce.number().min(0, "Tax rate must be at least 0").default(20),
+  taxRate: z.coerce.number().finite().min(0).max(100).default(0),
+  discount: z.coerce.number().finite().min(0).optional(),
 });
 export type InvoiceItemInput = z.infer<typeof InvoiceItemSchema>;
 
@@ -89,7 +100,7 @@ export const SaveInvoiceSchema = z.object({
   dueDate: z.string().min(1, "Due date is required"),
   currency: z.string().default("EUR"),
   subtotal: z.coerce.number().min(0, "Subtotal must be at least 0"),
-  taxRate: z.coerce.number().min(0, "Tax rate must be at least 0").default(20),
+  taxRate: z.coerce.number().finite().min(0).max(100).default(0),
   taxAmount: z.coerce.number().min(0).default(0),
   total: z.coerce.number().min(0, "Total amount must be at least 0"),
   status: z.enum(["Draft", "Sent", "Paid", "PartiallyPaid", "Overdue", "Cancelled"]).default("Sent"),
@@ -101,7 +112,7 @@ export const SaveInvoiceSchema = z.object({
 });
 export type SaveInvoiceInput = z.infer<typeof SaveInvoiceSchema>;
 
-const invoiceDate = z.string().refine((value) => {
+export const invoiceDate = z.string().refine((value) => {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return false;
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return date.toISOString().slice(0, 10) === value;
@@ -119,8 +130,23 @@ export const InvoiceFields = z.object({
   billingPeriodStart: invoiceDate.optional().nullable(),
   billingPeriodEnd: invoiceDate.optional().nullable(),
   showUnitPrice: z.boolean().optional(),
-  vatNotice: z.enum(["exemption", "cibsExemption", "reverseCharge"]).optional(),
-  items: z.array(InvoiceItemSchema).min(1, "Add at least one line item").max(100),
+  vatNotice: z.string().trim().max(400).optional().nullable(),
+  vatTreatment: z.enum(VAT_TREATMENTS).optional().nullable(),
+  issuerId: z.string().min(1).optional().nullable(),
+  serviceDate: invoiceDate.optional().nullable(),
+  advancePaymentDate: invoiceDate.optional().nullable(),
+  purchaseOrder: z.string().trim().max(120).optional().nullable(),
+  purchaseOrderRequired: z.boolean().optional().nullable(),
+  operationType: z.enum(["Services", "Goods", "Mixed"]).optional().nullable(),
+  deliveryAddress: z.string().trim().max(500).optional().nullable(),
+  vatOnDebits: z.boolean().optional().nullable(),
+  earlyDiscount: z.string().trim().max(1000).optional().nullable(),
+  latePenaltyRate: z.number().finite().min(0).max(100).optional().nullable(),
+  items: z.array(InvoiceItemSchema.extend({
+    description: z.string().trim().max(2000).default(""),
+    quantity: z.coerce.number().finite().min(0).default(0),
+    unitPrice: z.coerce.number().finite().min(0).default(0),
+  })).max(100),
 });
 
 export const InvoiceSchema = InvoiceFields.refine(({ issueDate, dueDate }) => new Date(dueDate) >= new Date(issueDate), {
@@ -182,3 +208,48 @@ export const CompanySettingsSchema = z.object({
   invoiceNotes: z.string().optional().nullable(),
 });
 export type CompanySettingsInput = z.infer<typeof CompanySettingsSchema>;
+
+const legalText = z.string().trim().max(500).optional().nullable();
+
+export const IssuerSchema = z.object({
+  legalName: z.string().trim().min(2).max(200),
+  legalForm: z.string().trim().min(2).max(80),
+  companyName: z.string().trim().max(200).optional(),
+  country: z.string().trim().min(2).max(100),
+  businessSize: z.enum(["Micro", "SME", "ETI", "Large"]).optional().nullable(),
+  address: legalText,
+  billingAddress: legalText,
+  postalCode: legalText,
+  city: legalText,
+  siren: legalText,
+  siret: legalText,
+  vatNumber: legalText,
+  registration: legalText,
+  shareCapital: legalText,
+  email: z.string().email().or(z.literal("")).optional().nullable(),
+  phone: legalText,
+  bankName: legalText,
+  iban: legalText,
+  bic: legalText,
+  earlyDiscount: legalText,
+  latePenaltyRate: z.number().finite().min(0).max(100).optional().nullable(),
+  sequencePrefix: z.string().trim().regex(/^[A-Z][A-Z0-9-]{0,20}$/),
+}).superRefine((data, ctx) => {
+  if (!isFrench(data.country)) return;
+  const siren = registrationDigits(data.siren);
+  const siret = registrationDigits(data.siret);
+  if (siren && !validSiren(siren)) ctx.addIssue({ code: "custom", path: ["siren"], message: "Invalid French SIREN." });
+  if (siret && (!validSiret(siret) || (siren && !siret.startsWith(siren)))) {
+    ctx.addIssue({ code: "custom", path: ["siret"], message: "Invalid French SIRET or inconsistent SIREN." });
+  }
+});
+
+export const PenaltyPeriodSchema = z.object({
+  startsOn: invoiceDate.refine((value) => /^\d{4}-(01|07)-01$/.test(value), "Use January 1 or July 1."),
+  ecbRate: z.number().finite().min(-10).max(100),
+  legalRate: z.number().finite().min(0).max(100),
+  sourceUrl: z.string().url().refine((value) => {
+    const url = URL.canParse(value) ? new URL(value) : null;
+    return url?.protocol === "https:" && /(^|\.)(gouv\.fr|europa\.eu)$/.test(url.hostname);
+  }, "Enter an official source URL."),
+});

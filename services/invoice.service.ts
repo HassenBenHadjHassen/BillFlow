@@ -1,40 +1,40 @@
 import db from "@/lib/db";
 import { InvoiceSchema, type InvoiceInput, type SaveInvoiceInput } from "@/schemas";
-import { calculateInvoiceTotals, calculateInvoicePaymentStatus, roundMoney } from "@/lib/financial";
+import { calculateInvoiceTotals, calculateInvoicePaymentStatus, calculateItemTotal, roundMoney } from "@/lib/financial";
 import { formatInvoiceNumber, INVOICE_TAX_RATE } from "@/lib/invoice";
-import { PdfService, type InvoicePdfData } from "./pdf.service";
+import { resolveVatTreatment } from "@/lib/invoice-compliance";
+import { operationId } from "@/lib/mcp/mutations";
+import { InvoiceIssuanceService } from "./invoice-issuance.service";
+import { invoiceInclude, invoiceTransaction, isDraft, itemOrder, persistInvoicePdf, prepareInvoiceDocument, type InvoiceTransaction } from "./invoice-record";
 import { StorageService } from "./storage.service";
-import type { Prisma } from "@prisma/client";
 
-const itemOrder = [{ position: "asc" }, { createdAt: "asc" }] satisfies Prisma.InvoiceItemOrderByWithRelationInput[];
-const defaultCompany = { companyName: "My Business", country: "France", invoiceNotes: null };
-
-type InvoiceTransaction = { tx: Prisma.TransactionClient; trackFile: (storagePath: string) => void };
-type DraftInvoicePatch = Partial<Omit<InvoiceInput, "vatNotice">> & { vatNotice?: InvoiceInput["vatNotice"] | null };
-
-function prepareItems(input: InvoiceInput["items"]) {
+function prepareItems(input: InvoiceInput["items"], treatment?: string | null) {
   const items = input.map((item, position) => ({
-    ...item, position, taxRate: INVOICE_TAX_RATE, total: roundMoney(item.quantity * item.unitPrice),
+    ...item, position, taxRate: treatment === "Standard" ? item.taxRate : INVOICE_TAX_RATE,
+    total: calculateItemTotal(item.quantity, item.unitPrice, item.discount),
   }));
   const totals = calculateInvoiceTotals(items);
   if (!Number.isSafeInteger(Math.round(totals.total * 100))) throw new Error("The invoice total is too large.");
-  return { items, totals };
+  const rates = new Set(items.map(({ taxRate }) => taxRate));
+  return { items, totals: { ...totals, taxRate: rates.size === 1 ? items[0].taxRate : 0 } };
 }
 
-async function saveGeneratedPdf(invoice: InvoicePdfData["invoice"] & {
-  client: InvoicePdfData["client"] & { id: string };
-  contract: InvoicePdfData["contract"];
-  items: InvoicePdfData["items"];
-  contractId: string | null;
-}, company: InvoicePdfData["company"], { tx, trackFile }: InvoiceTransaction) {
-  const pdf = await PdfService.generateAndSaveInvoicePdf({ invoice, client: invoice.client, contract: invoice.contract, items: invoice.items, company });
-  trackFile(pdf.storagePath);
-  await tx.invoice.update({ where: { id: invoice.id }, data: { pdfUrl: pdf.fileUrl } });
-  await tx.document.create({ data: {
-    name: pdf.name, type: "Invoice", fileUrl: pdf.fileUrl, storagePath: pdf.storagePath, fileSize: pdf.fileSize,
-    mimeType: pdf.mimeType, clientId: invoice.client.id, contractId: invoice.contractId, invoiceId: invoice.id,
-  } });
-  return pdf.fileUrl;
+function legalFields(data: InvoiceInput) {
+  return {
+    vatNotice: data.vatNotice || null,
+    vatTreatment: resolveVatTreatment(data.vatTreatment, data.vatNotice),
+    billingPeriodStart: data.billingPeriodStart ? new Date(data.billingPeriodStart) : null,
+    billingPeriodEnd: data.billingPeriodEnd ? new Date(data.billingPeriodEnd) : null,
+    serviceDate: data.serviceDate ? new Date(data.serviceDate) : null,
+    advancePaymentDate: data.advancePaymentDate ? new Date(data.advancePaymentDate) : null,
+    purchaseOrder: data.purchaseOrder ?? null,
+    purchaseOrderRequired: data.purchaseOrderRequired ?? null,
+    operationType: data.operationType ?? null,
+    deliveryAddress: data.deliveryAddress ?? null,
+    vatOnDebits: data.vatOnDebits ?? null,
+    earlyDiscount: data.earlyDiscount ?? null,
+    latePenaltyRate: data.latePenaltyRate ?? null,
+  };
 }
 
 export class InvoiceService {
@@ -72,11 +72,12 @@ export class InvoiceService {
         contract: true,
         items: { orderBy: itemOrder },
         payments: true,
+        correctionRoot: { select: { payments: true } },
       },
     });
 
     return invoices.map((inv) => {
-      const paid = inv.payments.reduce((sum, p) => sum + p.amount, 0);
+      const paid = (inv.kind === "CreditNote" ? [] : inv.correctionRoot?.payments ?? inv.payments).reduce((sum, p) => sum + p.amount, 0);
       const paymentCalc = calculateInvoicePaymentStatus(
         inv.total,
         paid,
@@ -106,12 +107,14 @@ export class InvoiceService {
         documents: {
           orderBy: { uploadedAt: "desc" },
         },
+        correctionRoot: { select: { payments: { orderBy: { paymentDate: "desc" } } } },
       },
     });
 
     if (!invoice) return null;
 
-    const paid = invoice.payments.reduce((sum, p) => sum + p.amount, 0);
+    const payments = invoice.kind === "CreditNote" ? [] : invoice.correctionRoot?.payments ?? invoice.payments;
+    const paid = payments.reduce((sum, p) => sum + p.amount, 0);
     const paymentCalc = calculateInvoicePaymentStatus(
       invoice.total,
       paid,
@@ -121,6 +124,7 @@ export class InvoiceService {
 
     return {
       ...invoice,
+      payments,
       amountPaid: paymentCalc.amountPaid,
       remainingBalance: paymentCalc.remainingBalance,
       computedStatus: paymentCalc.status,
@@ -138,11 +142,13 @@ export class InvoiceService {
     const issueDate = new Date(data.issueDate);
     const dueDate = new Date(data.dueDate);
     const subtotal = roundMoney(data.subtotal);
-    const taxRate = INVOICE_TAX_RATE;
-    const taxAmount = 0;
-    const total = subtotal;
+    const taxRate = data.taxRate ?? INVOICE_TAX_RATE;
+    const taxAmount = roundMoney(data.taxAmount ?? 0);
+    const total = roundMoney(data.total);
+    if (!Number.isFinite(issueDate.getTime()) || !Number.isFinite(dueDate.getTime()) || dueDate < issueDate ||
+        total !== roundMoney(subtotal + taxAmount)) throw new Error("Review the original dates and invoice totals before importing.");
 
-    return db.$transaction(async (tx) => {
+    return invoiceTransaction(async ({ tx, trackFile }) => {
       // 1. Check if invoice number is unique
       const existing = await tx.invoice.findUnique({
         where: { invoiceNumber: data.invoiceNumber },
@@ -163,8 +169,13 @@ export class InvoiceService {
           file.buffer,
           fileName,
           file.mimeType || "application/pdf",
-          "invoices"
+          `invoices/imports/${crypto.randomUUID()}`
         );
+        if (uploaded.mimeType !== "application/pdf") {
+          trackFile(uploaded.storagePath);
+          throw new Error("Choose an original PDF invoice.");
+        }
+        trackFile(uploaded.storagePath);
         pdfUrl = uploaded.fileUrl;
         storagePath = uploaded.storagePath;
         fileSize = uploaded.fileSize;
@@ -178,7 +189,14 @@ export class InvoiceService {
 
       const chosenPaymentDate = options?.paymentDate
         ? new Date(options.paymentDate)
-        : (data.paymentDate ? new Date(data.paymentDate) : issueDate);
+        : (data.paymentDate ? new Date(data.paymentDate) : null);
+      if (initialStatus === "Paid" && (!chosenPaymentDate || !Number.isFinite(chosenPaymentDate.getTime()))) {
+        throw new Error("Enter the date of the payment you received.");
+      }
+      if (!await tx.client.findFirst({ where: { id: data.clientId, isArchived: false } })) throw new Error("Choose an active client.");
+      if (data.contractId && !await tx.contract.findFirst({ where: { id: data.contractId, clientId: data.clientId, isArchived: false } })) {
+        throw new Error("Choose an active contract belonging to this client.");
+      }
 
       // 4. Create the invoice record
       const invoice = await tx.invoice.create({
@@ -194,6 +212,7 @@ export class InvoiceService {
           taxAmount,
           total,
           status: initialStatus,
+          source: "Imported",
           paymentDate: initialStatus === "Paid" ? chosenPaymentDate : null,
           notes: data.notes || null,
           pdfUrl,
@@ -225,7 +244,7 @@ export class InvoiceService {
       }
 
       // 6. If marked as paid, create a payment record
-      if (initialStatus === "Paid") {
+      if (initialStatus === "Paid" && chosenPaymentDate) {
         await tx.payment.create({
           data: {
             invoiceId: invoice.id,
@@ -285,20 +304,16 @@ export class InvoiceService {
     invoiceId: string,
     file: { buffer: Buffer; fileName: string; mimeType: string }
   ) {
-    const invoice = await db.invoice.findUnique({
-      where: { id: invoiceId },
-    });
-    if (!invoice) throw new Error("Invoice not found");
-
-    const fileName = file.fileName || `${invoice.invoiceNumber}.pdf`;
-    const uploaded = await StorageService.uploadFile(
-      file.buffer,
-      fileName,
-      file.mimeType || "application/pdf",
-      "invoices"
-    );
-
-    await db.$transaction(async (tx) => {
+    return invoiceTransaction(async ({ tx, trackFile }) => {
+      const invoice = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, include: invoiceInclude });
+      if (!isDraft(invoice) || invoice.isArchived) throw new Error("Only an active draft can have its PDF replaced.");
+      const fileName = file.fileName || `${invoice.invoiceNumber}.pdf`;
+      const uploaded = await StorageService.uploadFile(file.buffer, fileName, file.mimeType, `invoices/${invoiceId}/${crypto.randomUUID()}`);
+      trackFile(uploaded.storagePath);
+      if (uploaded.mimeType !== "application/pdf") throw new Error("Choose a PDF file.");
+      if (invoice.pdfUrl) {
+        await tx.document.updateMany({ where: { invoiceId, type: "Invoice", fileUrl: invoice.pdfUrl }, data: { isArchived: true } });
+      }
       await tx.invoice.update({
         where: { id: invoiceId },
         data: { pdfUrl: uploaded.fileUrl },
@@ -317,28 +332,23 @@ export class InvoiceService {
           invoiceId: invoice.id,
         },
       });
+      return uploaded.fileUrl;
     });
-
-    return uploaded.fileUrl;
   }
 
   /**
    * Attaches or links an existing invoice to a contract
    */
   static async attachToContract(invoiceId: string, contractId: string | null) {
-    const invoice = await db.invoice.findUnique({
-      where: { id: invoiceId },
-    });
-    if (!invoice) throw new Error("Invoice not found");
-
-    if (contractId) {
-      const contract = await db.contract.findUnique({
-        where: { id: contractId },
-      });
-      if (!contract) throw new Error("Contract not found");
-    }
-
     const updated = await db.$transaction(async (tx) => {
+      const invoice = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, include: invoiceInclude });
+      if (!isDraft(invoice) || invoice.isArchived) throw new Error("Only an active draft can be linked to a different contract.");
+      if (contractId) {
+        const contract = await tx.contract.findFirst({ where: { id: contractId, clientId: invoice.clientId, isArchived: false } });
+        if (!contract || (contract.issuerId && invoice.issuerId && contract.issuerId !== invoice.issuerId)) {
+          throw new Error("Choose a contract belonging to the invoice's client and legal issuer.");
+        }
+      }
       const inv = await tx.invoice.update({
         where: { id: invoiceId },
         data: { contractId: contractId || null },
@@ -356,12 +366,7 @@ export class InvoiceService {
       });
 
       // Also update any attached Document records for this invoice to point to the contract
-      if (contractId) {
-        await tx.document.updateMany({
-          where: { invoiceId: invoiceId },
-          data: { contractId: contractId },
-        });
-      }
+      await tx.document.updateMany({ where: { invoiceId }, data: { contractId } });
 
       return inv;
     });
@@ -399,32 +404,18 @@ export class InvoiceService {
       });
 
       if (!invoice) throw new Error("Invoice not found");
+      if (["Draft", "Cancelled", "Superseded"].includes(invoice.status) || invoice.kind !== "Invoice" || !invoice.payments.length) {
+        throw new Error("Choose an issued invoice with a recorded payment.");
+      }
 
       // 1. If invoice has payments, update the latest payment's date
-      if (invoice.payments.length > 0) {
-        await tx.payment.update({
-          where: { id: invoice.payments[0].id },
-          data: { paymentDate },
-        });
-      } else {
-        // If invoice was marked Paid but has no payment record, create one
-        await tx.payment.create({
-          data: {
-            invoiceId: invoice.id,
-            amount: invoice.total,
-            paymentDate,
-            paymentMethod: "BankTransfer",
-            notes: "Payment recorded",
-          },
-        });
-      }
+      await tx.payment.update({ where: { id: invoice.payments[0].id }, data: { paymentDate } });
 
       // 2. Update invoice's paymentDate and ensure status is Paid
       const updated = await tx.invoice.update({
         where: { id: invoiceId },
         data: {
           paymentDate,
-          status: "Paid",
         },
         include: {
           client: true,
@@ -451,184 +442,112 @@ export class InvoiceService {
     });
   }
 
-  static async createInvoice(data: InvoiceInput, options?: { autoSend?: boolean; transaction?: InvoiceTransaction }) {
-    const { items, totals } = prepareItems(data.items);
-    const create = async ({ tx, trackFile }: InvoiceTransaction) => {
-      const client = await tx.client.findUnique({ where: { id: data.clientId } });
-      if (!client || client.isArchived) throw new Error("Choose an active client.");
-      if (data.contractId) {
-        const contract = await tx.contract.findUnique({ where: { id: data.contractId } });
-        if (!contract || contract.isArchived || contract.clientId !== client.id) {
-          throw new Error("Choose a contract belonging to this client.");
-        }
-      }
-
-      const baseNumber = data.invoiceNumber || formatInvoiceNumber(client.companyName);
-      let invoiceNumber = baseNumber;
-      const matches = await tx.invoice.findMany({
-        where: { invoiceNumber: { startsWith: baseNumber } },
-        select: { invoiceNumber: true },
-      });
-      const usedNumbers = new Set(matches.map((match) => match.invoiceNumber));
-      if (data.invoiceNumber && usedNumbers.has(invoiceNumber)) {
-        throw new Error("An invoice with this number already exists.");
-      }
-      for (let suffix = 2; usedNumbers.has(invoiceNumber); suffix++) {
-        invoiceNumber = baseNumber + "-" + suffix;
-      }
-
-      const company = await tx.companySettings.findFirst() || defaultCompany;
+  static async createInvoice(data: InvoiceInput, options?: { transaction?: InvoiceTransaction }) {
+    const create = async (transaction: InvoiceTransaction) => {
+      const { tx } = transaction;
+      const client = await tx.client.findFirst({ where: { id: data.clientId, isArchived: false } });
+      if (!client) throw new Error("Choose an active client.");
+      const contract = data.contractId ? await tx.contract.findFirst({ where: { id: data.contractId, clientId: client.id, isArchived: false } }) : null;
+      if (data.contractId && !contract) throw new Error("Choose an active contract belonging to this client.");
+      if (data.issuerId && contract?.issuerId && data.issuerId !== contract.issuerId) throw new Error("Choose the issuer named on this contract.");
       const issueDate = new Date(data.issueDate);
+      const baseNumber = data.invoiceNumber || formatInvoiceNumber(client.companyName, issueDate);
+      let invoiceNumber = baseNumber;
+      const matches = await tx.invoice.findMany({ where: { invoiceNumber: { startsWith: baseNumber } }, select: { invoiceNumber: true } });
+      const usedNumbers = new Set(matches.map((match) => match.invoiceNumber));
+      if (data.invoiceNumber && usedNumbers.has(invoiceNumber)) throw new Error("An invoice with this reference already exists.");
+      for (let suffix = 2; usedNumbers.has(invoiceNumber); suffix++) invoiceNumber = baseNumber + "-" + suffix;
+      const legal = legalFields(data);
+      legal.vatTreatment ??= contract?.vatTreatment ?? null;
+      const { items, totals } = prepareItems(data.items, legal.vatTreatment);
       const invoice = await tx.invoice.create({
         data: {
-          clientId: client.id,
-          contractId: data.contractId || null,
-          invoiceNumber,
-          issueDate,
-          dueDate: new Date(data.dueDate),
-          currency: data.currency,
-          ...totals,
-          taxRate: INVOICE_TAX_RATE,
-          status: options?.autoSend ? "Sent" : "Draft",
-          notes: data.notes?.trim() ?? company.invoiceNotes,
-          showUnitPrice: data.showUnitPrice,
-          vatNotice: data.vatNotice,
-          billingPeriodStart: data.billingPeriodStart ? new Date(data.billingPeriodStart) : null,
-          billingPeriodEnd: data.billingPeriodEnd ? new Date(data.billingPeriodEnd) : null,
-          items: { create: items },
+          clientId: client.id, contractId: contract?.id, issuerId: data.issuerId ?? contract?.issuerId,
+          invoiceNumber, draftReference: invoiceNumber, source: "Generated", issueDate, dueDate: new Date(data.dueDate),
+          currency: data.currency, ...totals, ...legal, status: "Draft",
+          notes: data.notes ?? null, showUnitPrice: data.showUnitPrice, items: { create: items },
         },
-        include: { client: true, contract: true, items: { orderBy: itemOrder } },
+        include: invoiceInclude,
       });
-
-      const pdfUrl = await saveGeneratedPdf(invoice, company, { tx, trackFile });
-      return { ...invoice, pdfUrl };
+      return this.saveDraftDocument(invoice, transaction);
     };
-    if (options?.transaction) return create(options.transaction);
-
-    let storedPath: string | undefined;
-    try {
-      return await db.$transaction((tx) => create({ tx, trackFile: (value) => { storedPath = value; } }));
-    } catch (error) {
-      if (storedPath) await StorageService.deleteFile(storedPath);
-      throw error;
-    }
+    return options?.transaction ? create(options.transaction) : invoiceTransaction(create);
   }
 
-  static async updateDraft(id: string, patch: DraftInvoicePatch, transaction: InvoiceTransaction) {
-    const { tx } = transaction;
-    const current = await tx.invoice.findUnique({
-      where: { id }, include: { items: { orderBy: itemOrder }, _count: { select: { payments: true } } },
-    });
-    if (!current || current.isArchived || current.status !== "Draft" || current._count.payments) {
-      throw new Error("Choose an active draft invoice without recorded payments.");
-    }
+  private static async saveDraftDocument(invoice: Parameters<typeof prepareInvoiceDocument>[1], transaction: InvoiceTransaction) {
+    const { data } = await prepareInvoiceDocument(transaction.tx, invoice);
+    const { fileUrl } = await persistInvoicePdf(invoice, data, transaction);
+    return transaction.tx.invoice.update({ where: { id: invoice.id }, data: { pdfUrl: fileUrl }, include: invoiceInclude });
+  }
 
-    const { vatNotice, ...changes } = patch;
-    // Imported drafts may lack item rows. Validate the remaining fields without replacing their totals.
-    const validationItems = current.items.length ? current.items : [{ description: "Existing invoice", quantity: 1, unitPrice: current.subtotal }];
-    const data = InvoiceSchema.parse({
-      ...current,
-      issueDate: current.issueDate.toISOString(),
-      dueDate: current.dueDate.toISOString(),
-      billingPeriodStart: current.billingPeriodStart?.toISOString() ?? null,
-      billingPeriodEnd: current.billingPeriodEnd?.toISOString() ?? null,
-      vatNotice: vatNotice ?? undefined,
-      items: validationItems,
-      ...changes,
+  static async draftFindings(id: string) {
+    return db.$transaction(async (tx) => {
+      const invoice = await tx.invoice.findUniqueOrThrow({ where: { id }, include: invoiceInclude });
+      if (!isDraft(invoice)) throw new Error("Choose a draft. Use the historical audit for issued invoices.");
+      return (await prepareInvoiceDocument(tx, invoice)).findings;
     });
-    const client = await tx.client.findFirst({ where: { id: data.clientId, isArchived: false } });
-    if (!client) throw new Error("Choose an active client.");
-    if (data.contractId && !await tx.contract.findFirst({ where: { id: data.contractId, clientId: client.id, isArchived: false } })) {
-      throw new Error("Choose an active contract belonging to this client.");
-    }
-    if (data.invoiceNumber !== current.invoiceNumber && await tx.invoice.findFirst({ where: { invoiceNumber: data.invoiceNumber } })) {
-      throw new Error("An invoice with this number already exists.");
-    }
+  }
 
-    const replacement = patch.items ? prepareItems(data.items) : null;
-    const invoice = await tx.invoice.update({
-      where: { id },
-      data: {
-        clientId: data.clientId, contractId: data.contractId || null, invoiceNumber: data.invoiceNumber,
-        issueDate: new Date(data.issueDate), dueDate: new Date(data.dueDate), currency: data.currency,
-        notes: data.notes ?? null, showUnitPrice: data.showUnitPrice,
-        vatNotice: vatNotice === undefined ? current.vatNotice : vatNotice,
-        billingPeriodStart: data.billingPeriodStart ? new Date(data.billingPeriodStart) : null,
-        billingPeriodEnd: data.billingPeriodEnd ? new Date(data.billingPeriodEnd) : null,
-        ...(replacement && { ...replacement.totals, taxRate: INVOICE_TAX_RATE, items: { deleteMany: {}, create: replacement.items } }),
-      },
-      include: { client: true, contract: true, items: { orderBy: itemOrder } },
-    });
-    if (current.pdfUrl) await tx.document.updateMany({
-      where: { invoiceId: id, type: "Invoice", fileUrl: current.pdfUrl }, data: { isArchived: true },
-    });
-    const company = await tx.companySettings.findFirst() || defaultCompany;
-    const pdfUrl = await saveGeneratedPdf(invoice, company, transaction);
-    return { ...invoice, pdfUrl };
+  static async updateDraft(id: string, patch: Partial<InvoiceInput>, transaction?: InvoiceTransaction) {
+    const update = async (context: InvoiceTransaction) => {
+      const { tx } = context;
+      const current = await tx.invoice.findUnique({ where: { id }, include: invoiceInclude });
+      if (!current || current.isArchived || !isDraft(current)) throw new Error("Choose an active draft invoice without recorded payments.");
+      const delivery = await tx.mcpOperation.findUnique({ where: { id: operationId("send_invoice", id) } });
+      if (delivery) throw new Error("Review attempted delivery of this draft before editing it.");
+      const data = InvoiceSchema.parse({
+        ...current,
+        issueDate: current.issueDate.toISOString(), dueDate: current.dueDate.toISOString(),
+        billingPeriodStart: current.billingPeriodStart?.toISOString() ?? null, billingPeriodEnd: current.billingPeriodEnd?.toISOString() ?? null,
+        serviceDate: current.serviceDate?.toISOString() ?? null, advancePaymentDate: current.advancePaymentDate?.toISOString() ?? null,
+        items: current.items,
+        ...patch,
+      });
+      const client = await tx.client.findFirst({ where: { id: data.clientId, isArchived: false } });
+      if (!client) throw new Error("Choose an active client.");
+      const contract = data.contractId ? await tx.contract.findFirst({ where: { id: data.contractId, clientId: client.id, isArchived: false } }) : null;
+      if (data.contractId && !contract) throw new Error("Choose an active contract belonging to this client.");
+      if (data.issuerId && contract?.issuerId && data.issuerId !== contract.issuerId) throw new Error("Choose the issuer named on this contract.");
+      const legal = legalFields(data);
+      const replaceItems = patch.items !== undefined || (current.items.length > 0 && current.vatTreatment !== legal.vatTreatment);
+      const replacement = replaceItems ? prepareItems(data.items, legal.vatTreatment) : null;
+      const invoice = await tx.invoice.update({
+        where: { id },
+        data: {
+          clientId: data.clientId, contractId: data.contractId || null, issuerId: data.issuerId ?? contract?.issuerId ?? null,
+          invoiceNumber: data.invoiceNumber, draftReference: data.invoiceNumber, ...legal,
+          issueDate: new Date(data.issueDate), dueDate: new Date(data.dueDate), currency: data.currency,
+          notes: data.notes ?? null, showUnitPrice: data.showUnitPrice,
+          ...(replacement && { ...replacement.totals, items: { deleteMany: {}, create: replacement.items } }),
+        },
+        include: invoiceInclude,
+      });
+      return this.saveDraftDocument(invoice, context);
+    };
+    return transaction ? update(transaction) : invoiceTransaction(update);
   }
 
   static async updateInvoiceStatus(id: string, newStatus: string) {
-    const invoice = await db.invoice.findUnique({
-      where: { id },
-      include: { payments: true },
-    });
-
-    if (!invoice) throw new Error("Invoice not found");
-
-    // Immutability checks: Do not arbitrarily change status of fully paid invoices without proper audit
-    if (invoice.status === "Paid" && newStatus === "Draft") {
-      throw new Error("Cannot set a paid invoice back to Draft. Delete payments or issue a credit note instead.");
-    }
-
-    return db.invoice.update({
-      where: { id },
-      data: { status: newStatus },
+    if (newStatus === "Issued") return InvoiceIssuanceService.issue(id);
+    return db.$transaction(async (tx) => {
+      const invoice = await tx.invoice.findUniqueOrThrow({ where: { id } });
+      if (invoice.isArchived || newStatus !== "Sent" || invoice.status !== "Issued" || !invoice.issuedAt) {
+        throw new Error("Use issuance, delivery, payment or a linked correction to change the invoice lifecycle.");
+      }
+      return tx.invoice.update({ where: { id }, data: { status: "Sent", sentAt: new Date() } });
     });
   }
 
-  static async regeneratePdf(invoiceId: string) {
-    const invoice = await db.invoice.findUnique({
-      where: { id: invoiceId },
-      include: { client: true, contract: true, items: { orderBy: itemOrder } },
-    });
-    if (!invoice) throw new Error("Invoice not found");
-
-    const company = await db.companySettings.findFirst() || defaultCompany;
-    const pdf = await PdfService.generateAndSaveInvoicePdf({
-      invoice,
-      client: invoice.client,
-      contract: invoice.contract,
-      items: invoice.items,
-      company,
-    });
-    try {
-      await db.$transaction([
-        db.invoice.update({ where: { id: invoiceId }, data: { pdfUrl: pdf.fileUrl } }),
-        db.document.create({
-          data: {
-            name: pdf.name,
-            type: "Invoice",
-            fileUrl: pdf.fileUrl,
-            storagePath: pdf.storagePath,
-            fileSize: pdf.fileSize,
-            mimeType: pdf.mimeType,
-            clientId: invoice.clientId,
-            contractId: invoice.contractId,
-            invoiceId,
-          },
-        }),
-      ]);
-    } catch (error) {
-      await StorageService.deleteFile(pdf.storagePath);
-      throw error;
-    }
-    return pdf.fileUrl;
+  static async regeneratePdf(invoiceId: string, transaction?: InvoiceTransaction) {
+    const invoice = await this.updateDraft(invoiceId, {}, transaction);
+    return invoice.pdfUrl;
   }
 
   static async archiveInvoice(id: string) {
-    return db.invoice.update({
-      where: { id },
-      data: { isArchived: true },
+    return db.$transaction(async (tx) => {
+      const invoice = await tx.invoice.findUniqueOrThrow({ where: { id }, include: invoiceInclude });
+      if (!isDraft(invoice)) throw new Error("Only drafts can be archived. Use the correction workflow for issued invoices.");
+      return tx.invoice.update({ where: { id }, data: { isArchived: true } });
     });
   }
 }

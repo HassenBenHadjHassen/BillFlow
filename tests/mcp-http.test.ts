@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import db from "@/lib/db";
 import { getSession } from "@/lib/auth";
 import { GET as issuerMetadata } from "@/app/.well-known/oauth-authorization-server/route";
@@ -21,6 +21,7 @@ const secret = randomBytes(32).toString("hex");
 const verifier = randomBytes(32).toString("base64url");
 const email = `mcp-${randomBytes(8).toString("hex")}@example.invalid`;
 let ownerId: string;
+afterEach(() => vi.useRealTimers());
 
 const query = new URLSearchParams({
   response_type: "code", client_id: MCP_CLIENT_ID, redirect_uri: CHATGPT_CALLBACK, resource, scope: MCP_SCOPE,
@@ -118,14 +119,22 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
   expect(list.status).toBe(200);
   const { result } = await list.json();
   expect(result.tools.map((tool: { name: string }) => tool.name)).toEqual([
-    "search", "fetch", "billflow_collections", "list_clients", "get_financial_summary", "create_client", "create_invoice",
-    "update_invoice", "create_quote", "record_payment", "send_invoice", "upload_document",
+    "search", "fetch", "billflow_collections", "list_clients", "get_financial_summary", "check_invoice_compliance",
+    "list_invoice_issuers", "get_invoice_audit", "preview_invoice_correction", "get_invoice_correction_history",
+    "create_client", "create_invoice", "update_invoice", "regenerate_draft_invoice_pdf", "issue_invoice",
+    "create_replacement_invoice", "create_credit_note", "create_quote", "record_payment", "send_invoice", "upload_document",
   ]);
   expect(result.tools[0]._meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE] }]);
   const blocked = await mcp(rpc("tools/call", issued.access_token, { name: "create_client", arguments: {
     requestId: "readonly-scope", companyName: "Read-only client", email: "readonly@example.invalid",
   } }));
   expect((await blocked.json()).result).toMatchObject({ isError: true, _meta: {
+    "mcp/www_authenticate": [expect.stringContaining("insufficient_scope")],
+  } });
+  const correction = await mcp(rpc("tools/call", issued.access_token, { name: "create_credit_note", arguments: {
+    requestId: "readonly-credit", approvalId: "test-approval", confirmed: true,
+  } }));
+  expect((await correction.json()).result).toMatchObject({ isError: true, _meta: {
     "mcp/www_authenticate": [expect.stringContaining("insufficient_scope")],
   } });
 
@@ -140,6 +149,8 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
 });
 
 it("creates records with write consent, replays writes safely, and reads the resulting balances and quote", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-15T12:00:00Z"));
   const writeQuery = new URLSearchParams(query);
   writeQuery.set("scope", `${MCP_SCOPE} ${MCP_WRITE_SCOPE}`);
   vi.mocked(getSession).mockResolvedValue({ id: ownerId, email, name: "OAuth test owner" });
@@ -171,22 +182,30 @@ it("creates records with write consent, replays writes safely, and reads the res
   const suffix = randomBytes(6).toString("hex");
   const billingEmail = `billing-${suffix}@example.invalid`;
   const request = (tool: string) => `workflow-${suffix}-${tool}`;
-  const client = await call("create_client", { requestId: request("create_client"), companyName: `MCP Client ${suffix}`, email: billingEmail });
-  const operations = ["create_client", "create_invoice", "update_invoice", "create_quote", "upload_document", "record_payment"];
+  const client = await call("create_client", { requestId: request("create_client"), companyName: `MCP Client ${suffix}`, email: billingEmail,
+    customerType: "Business", address: "1 rue de l’exemple", postalCode: "75001", city: "Paris" });
+  const issuer = await db.invoiceIssuer.create({ data: {
+    legalName: "Example test issuer", legalForm: "EI", companyName: "Example test issuer", country: "France", businessSize: "Micro",
+    address: "1 rue du test", postalCode: "75001", city: "Paris", siren: "732829320", siret: "73282932000074",
+    earlyDiscount: "néant", sequencePrefix: `MCP-${suffix.toUpperCase()}`, cutoverApprovedAt: new Date("2026-12-15"),
+  } });
+  const operations = ["create_client", "create_invoice", "update_invoice", "issue_invoice", "create_quote", "upload_document", "record_payment"];
   let invoiceId: string | undefined;
   try {
     const clients = await call("list_clients", { query: suffix });
     expect(clients.clients).toMatchObject([{ id: client.id, email: billingEmail }]);
 
     const items = [{ description: "Design services", quantity: 2, unitPrice: 125 }];
-    const input = { requestId: request("create_invoice"), clientId: client.id, issueDate: "2032-05-01", dueDate: "2032-05-12", currency: "XTS", items };
+    const input = { requestId: request("create_invoice"), clientId: client.id, issuerId: issuer.id, issueDate: "2026-12-15",
+      dueDate: "2026-12-22", serviceDate: "2026-12-14", currency: "XTS", purchaseOrderRequired: false,
+      vatTreatment: "Franchise", operationType: "Services", confirmed: true, items };
     const invoice = await call("create_invoice", input);
     invoiceId = invoice.id;
     expect(invoice).toMatchObject({ status: "Draft", total: 250 });
     expect(await call("create_invoice", input)).toEqual(invoice);
     expect(await call("create_invoice", { ...input, currency: "USD" }, true)).toMatchObject({ text: expect.stringContaining("different details") });
 
-    expect(await call("update_invoice", { requestId: request("update_invoice"), invoiceId, changes: {
+    expect(await call("update_invoice", { requestId: request("update_invoice"), invoiceId, confirmed: true, changes: {
       items: [...items, { description: "Review", quantity: 1, unitPrice: 50 }],
     } })).toMatchObject({ id: invoiceId, status: "Draft", total: 300 });
     expect(await db.document.count({ where: { invoiceId, type: "Invoice", isArchived: false } })).toBe(1);
@@ -209,22 +228,27 @@ it("creates records with write consent, replays writes safely, and reads the res
       expect(fetch).toHaveBeenCalledTimes(1);
     } finally { vi.unstubAllGlobals(); }
 
-    expect(await call("send_invoice", { invoiceId, recipientEmail: "unrelated@example.invalid" }, true)).toMatchObject({ text: expect.stringContaining("must match") });
+    expect(await call("send_invoice", { invoiceId, recipientEmail: billingEmail, confirmed: true }, true)).toMatchObject({ text: expect.stringContaining("Issue the draft") });
     expect(smtp).not.toHaveBeenCalled();
-    const delivery = await call("send_invoice", { invoiceId, recipientEmail: billingEmail });
+    const issuance = { invoiceId, requestId: request("issue_invoice"), confirmed: true };
+    const issue = await call("issue_invoice", issuance);
+    expect(issue).toMatchObject({ status: "Issued" });
+    expect(await call("issue_invoice", issuance)).toEqual(issue);
+    expect(await call("send_invoice", { invoiceId, recipientEmail: "unrelated@example.invalid", confirmed: true }, true)).toMatchObject({ text: expect.stringContaining("must match") });
+    const delivery = await call("send_invoice", { invoiceId, recipientEmail: billingEmail, confirmed: true });
     expect(delivery).toMatchObject({ status: "Sent", recipient: billingEmail });
-    expect(await call("send_invoice", { invoiceId, recipientEmail: billingEmail })).toEqual(delivery);
+    expect(await call("send_invoice", { invoiceId, recipientEmail: billingEmail, confirmed: true })).toEqual(delivery);
     expect(smtp).toHaveBeenCalledTimes(1);
     expect(smtp.mock.calls[0][0].pdf.subarray(0, 5).toString()).toBe("%PDF-");
-    expect(await call("update_invoice", { requestId: request("late-update"), invoiceId, changes: { notes: "Changed" } }, true))
+    expect(await call("update_invoice", { requestId: request("late-update"), invoiceId, confirmed: true, changes: { notes: "Changed" } }, true))
       .toMatchObject({ text: expect.stringContaining("has been emailed") });
 
-    const payment = { requestId: request("record_payment"), invoiceId, amount: 100, currency: "XTS", paymentDate: "2032-05-08", paymentMethod: "BankTransfer" };
+    const payment = { requestId: request("record_payment"), invoiceId, amount: 100, currency: "XTS", paymentDate: "2026-12-18", paymentMethod: "BankTransfer" };
     const paid = await call("record_payment", payment);
     expect(paid).toMatchObject({ amount: 100, remainingBalance: 200 });
     expect(await call("record_payment", payment)).toEqual(paid);
     expect(await call("record_payment", { ...payment, requestId: request("overpayment"), amount: 250 }, true)).toMatchObject({ text: expect.stringContaining("remaining balance") });
-    const summary = await call("get_financial_summary", { startDate: "2032-05-01", endDate: "2032-05-31" });
+    const summary = await call("get_financial_summary", { startDate: "2026-12-01", endDate: "2026-12-31" });
     expect(summary.totals).toContainEqual({ currency: "XTS", invoiced: 300, collected: 100, outstanding: 200, overdue: 200, invoiceCount: 1, paymentCount: 1 });
   } finally {
     const documents = await db.document.findMany({ where: { clientId: client.id }, select: { storagePath: true } });
@@ -235,6 +259,7 @@ it("creates records with write consent, replays writes safely, and reads the res
       await db.invoice.delete({ where: { id: invoiceId } });
     }
     await db.client.delete({ where: { id: client.id } });
+    await db.invoiceIssuer.delete({ where: { id: issuer.id } });
     const operationIds = operations.map((tool) => operationId(tool, request(tool)));
     if (invoiceId) operationIds.push(operationId("send_invoice", invoiceId));
     await db.mcpOperation.deleteMany({ where: { id: { in: operationIds } } });

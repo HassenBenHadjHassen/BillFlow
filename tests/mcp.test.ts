@@ -11,7 +11,7 @@ import { PDFParse } from "pdf-parse";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 const root = path.resolve(import.meta.dirname, "..");
-const storage = path.join(root, "storage");
+const storage = path.resolve(root, process.env.STORAGE_DIR || "storage");
 const mcp = new Client({ name: "BillFlow tests", version: "1.0.0" });
 let fixture: string;
 
@@ -22,7 +22,7 @@ async function call(name: string, args: Record<string, string>) {
 beforeAll(async () => {
   await mkdir(storage, { recursive: true });
   fixture = await mkdtemp(path.join(storage, "mcp-test-"));
-  const database = `file:../storage/${path.basename(fixture)}/fixtures.db`;
+  const database = "file:" + path.join(fixture, "fixtures.db").replaceAll("\\", "/");
   const schema = execFileSync(process.execPath, [
     "node_modules/prisma/build/index.js", "migrate", "diff", "--from-empty", "--to-schema-datamodel", "prisma/schema.prisma", "--script",
   ], { cwd: root, encoding: "utf8" });
@@ -80,7 +80,7 @@ beforeAll(async () => {
     command: process.execPath,
     args: ["--import", "tsx", "scripts/mcp.ts"],
     cwd: root,
-    env: { DATABASE_URL: database, BILLFLOW_MCP_BASE_URL: "https://billflow.example" },
+    env: { DATABASE_URL: database, STORAGE_DIR: storage, BILLFLOW_MCP_BASE_URL: "https://billflow.example" },
   }));
 }, 25_000);
 
@@ -99,7 +99,10 @@ it("extracts text from a tax PDF with no text layer", async () => {
 
 it("advertises read-only tools and retrieves invoice data through the stdio process", async () => {
   const { tools } = await mcp.listTools();
-  expect(tools.map((tool) => tool.name)).toEqual(["search", "fetch", "billflow_collections", "list_clients", "get_financial_summary"]);
+  expect(tools.map((tool) => tool.name)).toEqual([
+    "search", "fetch", "billflow_collections", "list_clients", "get_financial_summary", "check_invoice_compliance",
+    "list_invoice_issuers", "get_invoice_audit", "preview_invoice_correction", "get_invoice_correction_history",
+  ]);
   expect(tools.every((tool) => tool.annotations?.readOnlyHint)).toBe(true);
   const search = await call("search", { query: "invoices INV-812" });
   const { results } = search.structuredContent as { results: { id: string }[] };

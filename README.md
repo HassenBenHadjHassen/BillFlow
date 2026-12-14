@@ -18,7 +18,7 @@ A custom, private, single-user business management web application built for fre
 2. **Clients**: Client directory, contact details, payment terms, currency preferences, notes, and individual 360° profile with full contract, invoice, payment, and document histories.
 3. **Contracts**: Fixed-price and monthly recurring contract management, start/end dates, automatic expiration calculation, renewal lineage tracking, and seamless 1-click renewal.
 4. **Recurring Billing**: Automated monthly recurring invoice generator with guaranteed idempotency and period locking (`billingPeriodStart` and `billingPeriodEnd`) to eliminate duplicate billing.
-5. **Invoices**: Sequential transactional numbering (`INV-YYYY-XXX`), live client selection, dynamic line items with tax/discount calculation, status lifecycle (`Draft` → `Sent` → `PartiallyPaid` → `Paid` / `Overdue`), and vector PDF generation.
+5. **Invoices**: Issuer-specific transactional numbering, French compliance checks, immutable issued PDFs, payment tracking and linked corrections. See the [invoice compliance audit and rollout guide](docs/invoice-compliance.md).
 6. **Payments**: Multi-payment tracking against invoices, automatic remaining balance calculation, and real-time status transitions.
 7. **Document Vault**: Encrypted/protected in-project storage for contracts, invoices, identity documents, and receipts with categorized filtering.
 8. **Financial Reports & CSV Export**: MRR/ARR breakdown, monthly income statements, collection rates, and 1-click streaming CSV exports.
@@ -87,7 +87,7 @@ The project includes an optimized PM2 production configuration in [`ecosystem.co
 ```bash
 npm run prod
 ```
-*This single command automatically creates `.env` (if missing), generates Prisma client, pushes database schema to SQLite, builds the Next.js bundle, starts/reloads PM2, and saves process persistence.*
+This command creates `.env` if needed, generates Prisma, builds Next.js and starts or reloads PM2. Initialize a new empty database during setup. For an existing installation, use the [reviewed invoice compliance upgrade](docs/invoice-compliance.md).
 
 ### Granular PM2 Commands
 
@@ -128,7 +128,7 @@ The BillFlow MCP server can read client records, contracts, invoices, quotes, an
 
 ### Connect directly to a VPS
 
-1. Deploy the updated BillFlow project to its existing HTTPS site. Install dependencies from `package-lock.json`, run `npm run db:push` for the additive `McpOperation` table, run `npm run build`, then restart the BillFlow process. Use Node.js 22.13 or newer. Keep the existing `DATABASE_URL` so Prisma upgrades the current SQLite database.
+1. Install dependencies from `package-lock.json` and use Node.js 22.13 or newer. Follow the [invoice compliance rollout guide](docs/invoice-compliance.md) before upgrading an existing database or restarting the production app.
 2. Set `BILLFLOW_MCP_BASE_URL` to the HTTPS origin, such as `https://billing.example.com`, and `BILLFLOW_MCP_OWNER_EMAIL` to the existing BillFlow sign-in email that can approve ChatGPT. Set `BILLFLOW_MCP_CLIENT_SECRET` to the output of the following command and keep that value private. Use a unique `BETTER_AUTH_SECRET` for BillFlow sessions. The `/mcp` route is disabled until those settings are valid.
 
    ```sh

@@ -37,8 +37,9 @@ export async function runMutation<T>(tool: string, key: string, input: unknown, 
     }, { timeout: 15_000 });
   } catch (error) {
     const saved = await db.mcpOperation.findUnique({ where: { id } });
+    const referenced = new Set((await db.document.findMany({ where: { storagePath: { in: newFiles } }, select: { storagePath: true } })).map(({ storagePath }) => storagePath));
+    await Promise.all(newFiles.filter((file) => !referenced.has(file)).map((file) => StorageService.deleteFile(file)));
     if (saved?.result) return operationResult<T>(saved, hash);
-    await Promise.all(newFiles.map((file) => StorageService.deleteFile(file)));
     throw error;
   }
 }

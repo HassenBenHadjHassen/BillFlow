@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { LayoutDashboard, Users, FileCheck2, Receipt, CreditCard, FolderOpen, CalendarSync, BarChart3, Settings, X } from "lucide-react";
+import { LayoutDashboard, Users, FileCheck2, Receipt, CreditCard, FolderOpen, CalendarSync, BarChart3, Settings, ShieldCheck, X } from "lucide-react";
 import { clsx } from "clsx";
 
 const groups = [
@@ -17,6 +17,7 @@ const groups = [
     { name: "Recurring billing", href: "/recurring", icon: CalendarSync },
   ] },
   { label: "Insights", items: [
+    { name: "Invoice Compliance", href: "/invoice-compliance", icon: ShieldCheck },
     { name: "Reports", href: "/reports", icon: BarChart3 },
     { name: "Documents", href: "/documents", icon: FolderOpen },
   ] },

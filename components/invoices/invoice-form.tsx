@@ -66,15 +66,14 @@ export function InvoiceForm({
   const [dueDate, setDueDate] = React.useState(format(addDays(new Date(), 30), "yyyy-MM-dd"));
   const [currency, setCurrency] = React.useState("EUR");
 
-  // All invoices are tax-free; the total follows the entered amount.
   const [subtotal, setSubtotal] = React.useState<number | string>(initialAmount ?? "");
-  const taxRate = INVOICE_TAX_RATE;
-  const taxAmount = 0;
-  const total = subtotal === "" ? "" : roundMoney(Number(subtotal) || 0);
+  const [taxRate, setTaxRate] = React.useState<number | string>(INVOICE_TAX_RATE);
+  const [taxAmount, setTaxAmount] = React.useState<number | string>(0);
+  const total = subtotal === "" ? "" : roundMoney((Number(subtotal) || 0) + (Number(taxAmount) || 0));
 
   // Status & payment
   const [status, setStatus] = React.useState<string>("Sent");
-  const [paymentDate, setPaymentDate] = React.useState(format(new Date(), "yyyy-MM-dd"));
+  const [paymentDate, setPaymentDate] = React.useState("");
   const [paymentMethod, setPaymentMethod] = React.useState("BankTransfer");
 
   // Optional billing period & notes
@@ -157,8 +156,8 @@ export function InvoiceForm({
     formData.append("dueDate", dueDate);
     formData.append("currency", currency);
     formData.append("subtotal", String(subtotal));
-    formData.append("taxRate", String(taxRate));
-    formData.append("taxAmount", String(taxAmount));
+    formData.append("taxRate", String(Number(taxRate)));
+    formData.append("taxAmount", String(Number(taxAmount)));
     formData.append("total", String(total));
     formData.append("status", activeStatus);
     if (notes) formData.append("notes", notes);
@@ -189,6 +188,8 @@ export function InvoiceForm({
         setDueDate(format(addDays(now, 30), "yyyy-MM-dd"));
         setCurrency("EUR");
         setSubtotal("");
+        setTaxRate(0);
+        setTaxAmount(0);
         setStatus("Sent");
         setPaymentDate(format(now, "yyyy-MM-dd"));
         setPaymentMethod("BankTransfer");
@@ -514,7 +515,9 @@ export function InvoiceForm({
                       type="number"
                       step="0.1"
                       value={taxRate}
-                      readOnly
+                      onChange={(event) => setTaxRate(event.target.value)}
+                      min="0"
+                      max="100"
                     />
                   </div>
 
@@ -526,7 +529,8 @@ export function InvoiceForm({
                       type="number"
                       step="0.01"
                       value={taxAmount}
-                      readOnly
+                      onChange={(event) => setTaxAmount(event.target.value)}
+                      min="0"
                     />
                   </div>
                 </div>

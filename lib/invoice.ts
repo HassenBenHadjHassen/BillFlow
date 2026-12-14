@@ -1,4 +1,4 @@
-/** Billflow invoices are always issued without VAT. */
+/** Legacy default for records with no explicit tax rate. */
 export const INVOICE_TAX_RATE = 0;
 
 export const INVOICE_VAT_NOTICES = {
@@ -19,6 +19,12 @@ export function getInvoiceLogo(logo?: string | null): string | undefined {
 
 export interface InvoiceParty {
   companyName: string;
+  legalName?: string | null;
+  legalForm?: string | null;
+  siren?: string | null;
+  registration?: string | null;
+  shareCapital?: string | null;
+  billingAddress?: string | null;
   contactName?: string | null;
   address?: string | null;
   city?: string | null;
@@ -67,20 +73,24 @@ function invoiceAddress(party: InvoiceParty) {
   return [party.address, locality].filter(Boolean).join(", ");
 }
 
-export function invoicePartyBlock(party?: InvoiceParty, billingContact = false) {
+export function invoicePartyBlock(party?: InvoiceParty) {
   const contact = party?.contactName?.trim();
-  const company = party?.companyName;
-  const name = (billingContact ? contact || company : company || contact) || "—";
+  const company = party?.legalName ? [party.legalName, party.legalForm].filter(Boolean).join(" ") : party?.companyName;
+  const name = company || contact || "—";
   if (!party) return { name, details: [] };
-  const secondaryName = billingContact ? company : contact;
+  const secondaryName = party.legalName && party.companyName !== party.legalName ? party.companyName : contact;
   const address = [invoiceAddress(party), party.country].filter(Boolean).join(", ");
   const details = [
     secondaryName !== name ? secondaryName : null,
     address,
+    party.billingAddress && "Adresse de facturation : " + party.billingAddress,
     party.email && "Email : " + party.email,
     party.phone && "Tél : " + party.phone,
+    party.siren && "SIREN : " + party.siren,
     party.siret && "SIRET : " + party.siret,
     party.vatNumber && "TVA Intra : " + party.vatNumber,
+    party.registration,
+    party.shareCapital && "Capital social : " + party.shareCapital,
   ].filter((value): value is string => Boolean(value));
   return { name, details };
 }
@@ -95,7 +105,7 @@ export function invoiceBankDetails(company: InvoiceCompany): string[] {
 
 export function invoiceFooter(company: InvoiceCompany): string {
   return [
-    company.companyName,
+    company.legalName ? [company.legalName, company.legalForm].filter(Boolean).join(" ") : company.companyName,
     company.siret && "SIRET " + company.siret,
     invoiceAddress(company),
   ].filter(Boolean).join(" • ").replace(/\s+/g, " ");
@@ -112,6 +122,11 @@ export function invoiceBillingDetails(
     dueDate: string | Date;
     billingPeriodStart?: string | Date | null;
     billingPeriodEnd?: string | Date | null;
+    serviceDate?: string | Date | null;
+    advancePaymentDate?: string | Date | null;
+    purchaseOrder?: string | null;
+    operationType?: string | null;
+    deliveryAddress?: string | null;
   },
   company: InvoiceCompany,
   contract?: { title: string; contractNumber: string } | null,
@@ -122,9 +137,18 @@ export function invoiceBillingDetails(
   ];
   if (company.iban) details.push({ label: "Règlement", value: "Virement", emphasis: false });
   if (contract) details.push({ label: "Contrat", value: contract.contractNumber + " · " + contract.title, emphasis: false });
+  if (invoice.purchaseOrder) details.push({ label: "Bon de commande", value: invoice.purchaseOrder, emphasis: false });
+  if (invoice.serviceDate) details.push({
+    label: invoice.operationType === "Goods" ? "Date de livraison" : "Date de prestation",
+    value: formatInvoiceDate(invoice.serviceDate), emphasis: false,
+  });
+  if (invoice.advancePaymentDate) details.push({ label: "Acompte reçu le", value: formatInvoiceDate(invoice.advancePaymentDate), emphasis: false });
+  const operations: Record<string, string> = { Services: "Prestations de services", Goods: "Livraisons de biens", Mixed: "Livraisons de biens et prestations de services" };
+  if (invoice.operationType && operations[invoice.operationType]) details.push({ label: "Nature des opérations", value: operations[invoice.operationType], emphasis: false });
+  if (invoice.deliveryAddress) details.push({ label: "Adresse de livraison", value: invoice.deliveryAddress, emphasis: false });
   if (invoice.billingPeriodStart || invoice.billingPeriodEnd) {
     details.push({
-      label: "Période",
+      label: invoice.advancePaymentDate && formatInvoiceDate(invoice.billingPeriodEnd) > formatInvoiceDate(invoice.issueDate) ? "Période prévue" : "Période",
       value: formatInvoiceDate(invoice.billingPeriodStart) + " – " + formatInvoiceDate(invoice.billingPeriodEnd),
       emphasis: false,
     });

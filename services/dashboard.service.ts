@@ -1,4 +1,5 @@
 import db from "@/lib/db";
+import { invoiceLedgerStatus, revenueInvoices } from "@/lib/invoice-accounting";
 import {
   startOfMonth,
   endOfMonth,
@@ -8,7 +9,7 @@ import {
   format,
   differenceInCalendarDays,
 } from "date-fns";
-import { roundMoney, calculateInvoicePaymentStatus, DEFAULT_ESTIMATED_TAX_RATE } from "@/lib/financial";
+import { roundMoney, DEFAULT_ESTIMATED_TAX_RATE } from "@/lib/financial";
 import { UpcomingEvent } from "@/types";
 
 export class DashboardService {
@@ -54,10 +55,7 @@ export class DashboardService {
 
     // 2. Fetch all active invoices to compute Outstanding and Overdue
     const allInvoices = await db.invoice.findMany({
-      where: {
-        isArchived: false,
-        status: { not: "Cancelled" },
-      },
+      where: revenueInvoices,
       include: {
         payments: { select: { amount: true } },
         client: { select: { companyName: true } },
@@ -80,7 +78,7 @@ export class DashboardService {
 
     for (const inv of allInvoices) {
       const paid = inv.payments.reduce((s, p) => s + p.amount, 0);
-      const calc = calculateInvoicePaymentStatus(inv.total, paid, inv.dueDate, inv.status);
+      const calc = invoiceLedgerStatus(inv, paid);
 
       outstandingRevenue += calc.remainingBalance;
 
@@ -136,7 +134,7 @@ export class DashboardService {
           _sum: { amount: true },
         }),
         db.invoice.aggregate({
-          where: { issueDate: { gte: mStart, lte: mEnd }, status: { not: "Cancelled" }, isArchived: false },
+          where: { ...revenueInvoices, issueDate: { gte: mStart, lte: mEnd } },
           _sum: { total: true },
         }),
       ]);
@@ -151,6 +149,7 @@ export class DashboardService {
     // 5. Invoice Status Breakdown for Donut Chart
     const statusBreakdown = [
       { name: "Paid", count: statusCounts.Paid || 0, color: "#10b981" },
+      { name: "Issued", count: statusCounts.Issued || 0, color: "#6366f1" },
       { name: "Sent", count: statusCounts.Sent || 0, color: "#3b82f6" },
       { name: "Partially Paid", count: statusCounts.PartiallyPaid || 0, color: "#f59e0b" },
       { name: "Overdue", count: statusCounts.Overdue || 0, color: "#ef4444" },
@@ -195,20 +194,24 @@ export class DashboardService {
     const pendingInvoices = await db.invoice.findMany({
       where: {
         isArchived: false,
-        status: { in: ["Sent", "PartiallyPaid", "Overdue"] },
+        status: { in: ["Issued", "Sent", "PartiallyPaid", "Overdue"] },
+        kind: { not: "CreditNote" },
       },
-      include: { client: true },
+      include: { client: true, payments: true, correctionRoot: { select: { payments: true } } },
       orderBy: { dueDate: "asc" },
       take: 5,
     });
 
     for (const inv of pendingInvoices) {
       const days = differenceInCalendarDays(new Date(inv.dueDate), now);
+      const received = (inv.correctionRoot?.payments ?? inv.payments).reduce((sum, payment) => sum + payment.amount, 0);
+      const balance = roundMoney(inv.total - received);
+      if (balance <= 0) continue;
       if (days < 0) {
         upcomingEvents.push({
           id: `inv-${inv.id}`,
           title: `Overdue: ${inv.invoiceNumber}`,
-          description: `${inv.client.companyName} - €${inv.total}`,
+          description: `${inv.client.companyName} - ${balance} ${inv.currency}`,
           date: inv.dueDate,
           type: "invoice_overdue",
           badge: `${Math.abs(days)}d overdue`,
@@ -218,7 +221,7 @@ export class DashboardService {
         upcomingEvents.push({
           id: `inv-${inv.id}`,
           title: `Due Soon: ${inv.invoiceNumber}`,
-          description: `${inv.client.companyName} - €${inv.total}`,
+          description: `${inv.client.companyName} - ${balance} ${inv.currency}`,
           date: inv.dueDate,
           type: "invoice_due",
           badge: days === 0 ? "Due today" : `Due in ${days}d`,

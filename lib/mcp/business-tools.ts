@@ -3,7 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import db from "@/lib/db";
-import { calculateInvoiceTotals, roundMoney } from "@/lib/financial";
+import { calculateInvoiceTotals, calculateItemTotal, roundMoney } from "@/lib/financial";
 import { INVOICE_TAX_RATE } from "@/lib/invoice";
 import { ClientSchema, InvoiceFields, InvoiceItemSchema, InvoiceSchema, PaymentSchema } from "@/schemas";
 import { ClientService } from "@/services/client.service";
@@ -15,6 +15,12 @@ import { chatGptFile, downloadChatGptFile } from "./attachments";
 import { MCP_RESOURCE_METADATA_PATH, MCP_SCOPE, MCP_WRITE_SCOPE } from "./http-config";
 import { BillFlowActionError, operationId, operationResult, requestHash, runMutation, type BillFlowTransaction } from "./mutations";
 import { sendInvoice } from "./send-invoice";
+import { InvoiceComplianceError } from "@/lib/invoice-compliance";
+import { revenueInvoices } from "@/lib/invoice-accounting";
+import { InvoiceCorrectionService } from "@/services/invoice-correction.service";
+import { InvoiceIssuanceService } from "@/services/invoice-issuance.service";
+import { auditInvoiceVault } from "@/services/invoice-audit-db";
+import { filterAudit } from "@/services/invoice-audit.service";
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const requestId = z.string().trim().min(8).max(120).describe("A fresh unique ID for this action. Reuse it with the same details if retrying.");
@@ -50,9 +56,9 @@ async function financialSummary(startDate: string, endDate: string) {
   const start = new Date(`${startDate}T00:00:00Z`);
   const end = new Date(`${endDate}T23:59:59.999Z`);
   const [invoices, payments] = await db.$transaction([
-    db.invoice.findMany({ where: { isArchived: false, status: { notIn: ["Draft", "Cancelled"] }, issueDate: { lte: end } },
+    db.invoice.findMany({ where: { ...revenueInvoices, issueDate: { lte: end } },
       select: { issueDate: true, dueDate: true, total: true, currency: true, id: true } }),
-    db.payment.findMany({ where: { paymentDate: { lte: end }, invoice: { isArchived: false, status: { notIn: ["Draft", "Cancelled"] } } },
+    db.payment.findMany({ where: { paymentDate: { lte: end }, invoice: revenueInvoices },
       select: { paymentDate: true, invoiceId: true, amount: true, invoice: { select: { currency: true } } } }),
   ]);
   const totals = new Map<string, { currency: string; invoiced: number; collected: number; outstanding: number; overdue: number; invoiceCount: number; paymentCount: number }>();
@@ -112,7 +118,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
         orderBy: [{ companyName: "asc" }, { id: "asc" }], take: limit + 1,
         ...(cursor && { cursor: { id: key(cursor, "client") }, skip: 1 }),
         select: { id: true, companyName: true, contactName: true, email: true, phone: true, address: true, city: true,
-          postalCode: true, country: true, vatNumber: true, siret: true, isArchived: true },
+          postalCode: true, country: true, vatNumber: true, siret: true, siren: true, customerType: true, isArchived: true },
       });
       const page = clients.slice(0, limit);
       return result({ clients: page.map((client) => ({ ...client, url: url(base, "client", client.id) })), nextCursor: clients.length > limit ? page.at(-1)?.id : null });
@@ -127,6 +133,46 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     try { return result(await financialSummary(startDate, endDate)); }
     catch (error) { return unavailable(error instanceof BillFlowActionError ? error.message : "BillFlow could not calculate the financial summary."); }
   });
+
+  server.registerTool("check_invoice_compliance", {
+    description: "Check draft readiness for issuance and list missing invoice details or conflicting terms.",
+    inputSchema: { invoiceId: recordId }, annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ invoiceId }) => {
+    try { return result({ findings: await InvoiceService.draftFindings(key(invoiceId, "invoice")) }); }
+    catch { return unavailable("Choose a draft. Use the historical audit for issued invoices."); }
+  });
+  server.registerTool("list_invoice_issuers", {
+    description: "List distinct configured legal issuers and their numbering readiness.",
+    annotations: READ_ONLY, _meta: readMeta,
+  }, async () => result({ issuers: await db.invoiceIssuer.findMany({
+    orderBy: { legalName: "asc" },
+    select: { id: true, legalName: true, legalForm: true, country: true, siren: true, cutoverApprovedAt: true },
+  }) }));
+  server.registerTool("get_invoice_audit", {
+    description: "Read original-PDF audit results, including records that require manual review.",
+    inputSchema: {
+      invoiceId: recordId.optional(), clientId: recordId.optional(), issuerId: recordId.optional(), year: z.string().regex(/^\d{4}$/).optional(),
+      status: z.string().max(80).optional(), issue: z.string().max(80).optional(), offset: z.number().int().min(0).default(0),
+    }, annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ offset, ...filters }) => {
+    try {
+      const rows = filterAudit(await auditInvoiceVault(), {
+        ...filters, invoiceId: filters.invoiceId && key(filters.invoiceId, "invoice"), clientId: filters.clientId && key(filters.clientId, "client"),
+      });
+      return result({ rows: rows.slice(offset, offset + 20), total: rows.length, nextOffset: offset + 20 < rows.length ? offset + 20 : null });
+    } catch { return unavailable("The historical audit could not read the invoice register."); }
+  });
+  server.registerTool("preview_invoice_correction", {
+    description: "Preview a proposed correction using a prepared draft. Shows whether a credit note is required and how receipts will be reconciled. The owner approves the proposal in the dashboard.",
+    inputSchema: { invoiceId: recordId, draftId: recordId }, annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ invoiceId, draftId }) => {
+    try { return result(await InvoiceCorrectionService.preview({ originalId: key(invoiceId, "invoice"), draftId: key(draftId, "invoice") })); }
+    catch (error) { return unavailable(error instanceof Error ? error.message : "The correction preview is unavailable."); }
+  });
+  server.registerTool("get_invoice_correction_history", {
+    description: "Read the original, replacement and any credit note linked to an invoice.",
+    inputSchema: { invoiceId: recordId }, annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ invoiceId }) => result({ corrections: await InvoiceCorrectionService.history(key(invoiceId, "invoice")) }));
 
   // The local stdio server retains its read-only trust boundary.
   if (!oauthScopes) return;
@@ -151,6 +197,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
       }
       try { return result(await run(schema.parse(args))); }
       catch (error) {
+        if (error instanceof InvoiceComplianceError) return unavailable(error.message);
         if (error instanceof BillFlowActionError) return unavailable(error.message);
         if (error instanceof z.ZodError) return unavailable(error.issues.map((issue) => issue.message).join(" "));
         if (error instanceof Error && /^(Choose |An invoice |The invoice total |Upload rejected:|Invalid .* file:|File .*not supported|File type .*not supported)/.test(error.message)) return unavailable(error.message);
@@ -174,14 +221,14 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     });
 
   writeTool("create_invoice", "Generate a draft invoice and its PDF. Use an existing client ID and get confirmation of the issue date, due date, currency, and line items before creating it. Call send_invoice separately when authorized to email it.",
-    InvoiceFields.extend({ requestId }), async ({ requestId, ...input }) => {
+    InvoiceFields.extend({ requestId, confirmed: z.literal(true) }), async ({ requestId, confirmed, ...input }) => {
       const data = InvoiceSchema.parse({ ...input, clientId: key(input.clientId, "client"), contractId: input.contractId ? key(input.contractId, "contract") : input.contractId });
       const invoice = await runMutation("create_invoice", requestId, data, async (transaction) => invoiceResult(await InvoiceService.createInvoice(data, { transaction })));
       return { ...invoice, url: url(base, "invoice", invoice.id) };
     });
 
   writeTool("update_invoice", "Update a draft invoice and regenerate its PDF. Supply only the fields to change. If items is present, it replaces all line items. Confirm changes with the user before editing.",
-    z.object({ requestId, invoiceId: recordId, changes: invoicePatch }), async ({ requestId, invoiceId, changes }) => {
+    z.object({ requestId, invoiceId: recordId, changes: invoicePatch, confirmed: z.literal(true) }), async ({ requestId, invoiceId, changes }) => {
       if (!Object.keys(changes).length) throw new BillFlowActionError("Provide at least one invoice field to change.");
       const id = key(invoiceId, "invoice");
       const invoice = await runMutation("update_invoice", requestId, { id, changes }, async (transaction) => {
@@ -192,6 +239,32 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
       return { ...invoice, url: url(base, "invoice", invoice.id) };
     }, { destructive: true });
 
+  const confirmedInvoice = z.object({ requestId, invoiceId: recordId, confirmed: z.literal(true) });
+  writeTool("regenerate_draft_invoice_pdf", "Regenerate the current draft PDF after the user confirms the draft. The invoice stays in draft.",
+    confirmedInvoice, async ({ requestId, invoiceId }) => {
+      const id = key(invoiceId, "invoice");
+      return runMutation("regenerate_draft_invoice_pdf", requestId, { id }, async (transaction) => {
+        await InvoiceService.regeneratePdf(id, transaction);
+        return { invoiceId: id, url: url(base, "invoice", id) };
+      });
+    });
+  writeTool("issue_invoice", "Issue a compliant draft and permanently allocate its legal number after explicit confirmation.",
+    confirmedInvoice, async ({ requestId, invoiceId }) => {
+      const id = key(invoiceId, "invoice");
+      return runMutation("issue_invoice", requestId, { id }, async (transaction) => ({
+        ...invoiceResult(await InvoiceIssuanceService.issue(id, transaction)), url: url(base, "invoice", id),
+      }));
+    });
+  for (const [tool, method] of [["create_replacement_invoice", "Replacement"], ["create_credit_note", "CreditNoteAndReplacement"]] as const) {
+    writeTool(tool, method === "Replacement"
+      ? "Issue an approved replacement for an unpaid invoice using the owner's dashboard approval reference."
+      : "Issue the owner's approved credit note and linked replacement together, retaining the existing payment ledger.",
+    z.object({ requestId, approvalId: recordId, confirmed: z.literal(true) }), async ({ requestId, approvalId }) => {
+      const record = await runMutation(tool, requestId, { approvalId }, (transaction) => InvoiceCorrectionService.issue(approvalId, method, transaction));
+      return { id: record.id, originalId: record.originalId, creditNoteId: record.creditNoteId, replacementId: record.replacementId };
+    });
+  }
+
   writeTool("create_quote", "Generate a quotation PDF and store it under Quotes in the BillFlow document vault. A quote does not create an invoice. Confirm the client, dates, currency, and line items.",
     z.object({ requestId, clientId: recordId, issueDate: date, validUntil: date, currency, notes: z.string().max(5000).optional(), items: z.array(InvoiceItemSchema).min(1).max(100) }),
     async ({ requestId, ...input }) => {
@@ -200,7 +273,8 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
         const client = await activeClient(transaction, input.clientId);
         const company = await transaction.tx.companySettings.findFirst() || { companyName: "My Business" };
         const number = `DEVIS-${input.issueDate.replaceAll("-", "")}-${randomBytes(5).toString("hex").toUpperCase()}`;
-        const items = input.items.map((item) => ({ ...item, taxRate: INVOICE_TAX_RATE, total: roundMoney(item.quantity * item.unitPrice) }));
+        const items = input.items.map((item) => ({ ...item, taxRate: INVOICE_TAX_RATE, total: calculateItemTotal(item.quantity, item.unitPrice, item.discount) }));
+        if (items.some(({ total }) => total < 0)) throw new BillFlowActionError("A quote discount exceeds its line amount.");
         const totals = calculateInvoiceTotals(items);
         if (!Number.isSafeInteger(Math.round(totals.total * 100))) throw new BillFlowActionError("The quote total is too large.");
         const pdf = await PdfService.generateInvoicePdf({ company, client, items, invoice: {
@@ -217,16 +291,17 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     PaymentSchema.extend({ requestId, currency, amount: z.number().finite().min(0.01), paymentDate: date }), async ({ requestId, currency, ...input }) => {
       const invoiceId = key(input.invoiceId, "invoice");
       const payment = await runMutation("record_payment", requestId, { ...input, currency, invoiceId }, async ({ tx }) => {
-        const invoice = await tx.invoice.findFirst({ where: { id: invoiceId, isArchived: false, status: { not: "Cancelled" } },
-          include: { payments: { select: { amount: true, reference: true } } } });
+        const invoice = await tx.invoice.findFirst({ where: { id: invoiceId, isArchived: false, status: { notIn: ["Draft", "Cancelled", "Superseded"] } },
+          include: { payments: true, correctionRoot: { include: { payments: true } } } });
         if (!invoice) throw new BillFlowActionError("Choose an active invoice before recording payment.");
         if (invoice.currency !== currency) throw new BillFlowActionError(`Record the payment in the invoice currency (${invoice.currency}).`);
         const amount = roundMoney(input.amount);
-        const paid = roundMoney(invoice.payments.reduce((sum, item) => sum + item.amount, 0));
+        const payments = invoice.correctionRoot?.payments ?? invoice.payments;
+        const paid = roundMoney(payments.reduce((sum, item) => sum + item.amount, 0));
         if (!Number.isSafeInteger(Math.round(amount * 100)) || amount > roundMoney(invoice.total - paid)) {
           throw new BillFlowActionError("The payment must fit within the invoice’s remaining balance.");
         }
-        if (input.reference && invoice.payments.some((item) => item.reference === input.reference)) {
+        if (input.reference && payments.some((item) => item.reference === input.reference)) {
           throw new BillFlowActionError("A payment with that reference is already recorded for this invoice.");
         }
         const saved = await PaymentService.recordPayment({ ...input, amount, invoiceId }, tx);
@@ -237,7 +312,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     });
 
   writeTool("send_invoice", "Email the invoice PDF to the client’s saved billing address. Ask the user to confirm the invoice and the exact recipient before invoking. BillFlow checks the supplied email against the client record and prevents duplicate deliveries.",
-    z.object({ invoiceId: recordId, recipientEmail: z.string().trim().email() }), async ({ invoiceId, recipientEmail }) => {
+    z.object({ invoiceId: recordId, recipientEmail: z.string().trim().email(), confirmed: z.literal(true) }), async ({ invoiceId, recipientEmail }) => {
       const delivery = await sendInvoice(invoiceId, recipientEmail);
       return { ...delivery, url: url(base, "invoice", delivery.invoiceId) };
     }, { external: true });

@@ -13,6 +13,7 @@
     "db:push": "prisma db push",
     "db:migrate": "prisma migrate dev",
     "db:generate": "prisma generate",
+    "invoices:audit": "tsx scripts/audit-invoices.ts",
     "db:seed": "tsx prisma/seed.ts",
     "create-admin": "prisma db push && tsx scripts/create-admin.ts",
     "prod": "node scripts/prod.js",

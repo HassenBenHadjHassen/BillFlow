@@ -1,6 +1,7 @@
 import db from "@/lib/db";
 import { format, startOfYear, endOfYear } from "date-fns";
-import { roundMoney, calculateInvoicePaymentStatus } from "@/lib/financial";
+import { roundMoney } from "@/lib/financial";
+import { invoiceLedgerStatus, revenueInvoices } from "@/lib/invoice-accounting";
 
 export class ReportService {
   static async getFinancialReports(startDate?: Date, endDate?: Date) {
@@ -22,10 +23,7 @@ export class ReportService {
         orderBy: { paymentDate: "asc" },
       }),
       db.invoice.findMany({
-        where: {
-          isArchived: false,
-          status: { not: "Cancelled" },
-        },
+        where: revenueInvoices,
         include: {
           client: true,
           payments: true,
@@ -92,7 +90,7 @@ export class ReportService {
 
     for (const inv of allInvoices) {
       const paid = inv.payments.reduce((sum, p) => sum + p.amount, 0);
-      const calc = calculateInvoicePaymentStatus(inv.total, paid, inv.dueDate, inv.status);
+      const calc = invoiceLedgerStatus(inv, paid);
 
       totalInvoicedAll += inv.total;
       totalPaidAll += paid;
@@ -133,7 +131,7 @@ export class ReportService {
    */
   static async exportInvoicesToCsv(): Promise<string> {
     const invoices = await db.invoice.findMany({
-      where: { isArchived: false },
+      where: revenueInvoices,
       include: {
         client: true,
         contract: true,

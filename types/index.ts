@@ -1,6 +1,6 @@
 export type ContractStatus = 'Draft' | 'Active' | 'ExpiringSoon' | 'Expired' | 'Terminated';
 export type BillingFrequency = 'One-time' | 'Monthly' | 'Quarterly' | 'Yearly';
-export type InvoiceStatus = 'Draft' | 'Sent' | 'Paid' | 'PartiallyPaid' | 'Overdue' | 'Cancelled';
+export type InvoiceStatus = 'Draft' | 'Issued' | 'Sent' | 'Paid' | 'PartiallyPaid' | 'Overdue' | 'Cancelled' | 'Superseded';
 export type PaymentMethod = 'BankTransfer' | 'Cash' | 'Card' | 'PayPal' | 'Other';
 export type DocumentType = 'Contract' | 'SignedContract' | 'Invoice' | 'Receipt' | 'Quote' | 'TaxDocument' | 'Identification' | 'Other';
 
@@ -22,6 +22,9 @@ export interface ClientDTO {
   country: string | null;
   vatNumber: string | null;
   siret: string | null;
+  siren?: string | null;
+  customerType?: string | null;
+  billingAddress?: string | null;
   notes: string | null;
   isArchived: boolean;
   createdAt: Date;

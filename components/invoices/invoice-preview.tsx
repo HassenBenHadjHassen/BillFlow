@@ -1,10 +1,11 @@
 import type { CSSProperties, ReactNode } from "react";
 import { formatCurrency } from "@/lib/financial";
 import {
-  getInvoiceLogo, getInvoiceVatNotice, invoiceBankDetails, invoiceBillingDetails,
+  getInvoiceLogo, invoiceBankDetails, invoiceBillingDetails,
   invoiceFooter, invoiceLabels, invoicePaper, invoicePartyBlock, type InvoiceParty,
 } from "@/lib/invoice";
 import type { InvoicePdfData } from "@/services/pdf.service";
+import { invoiceVatLegend } from "@/lib/invoice-compliance";
 
 type PreviewProps = {
   company: InvoicePdfData["company"];
@@ -32,8 +33,8 @@ function BillingCard({ label, children }: { label: string; children: ReactNode }
   );
 }
 
-function Party({ label, party, billingContact }: { label: string; party?: InvoiceParty; billingContact?: boolean }) {
-  const { name, details } = invoicePartyBlock(party, billingContact);
+function Party({ label, party }: { label: string; party?: InvoiceParty }) {
+  const { name, details } = invoicePartyBlock(party);
   return (
     <BillingCard label={label}>
       <p className="font-bold text-[color:var(--invoice-ink)]">{name}</p>
@@ -44,7 +45,7 @@ function Party({ label, party, billingContact }: { label: string; party?: Invoic
 
 export function InvoicePreview({ company, client, contract, invoice, items }: PreviewProps) {
   const logo = getInvoiceLogo(company.logo);
-  const notice = getInvoiceVatNotice(invoice.vatNotice);
+  const notice = invoiceVatLegend(invoice);
   const billing = invoiceBillingDetails(invoice, company, contract);
   const bank = invoiceBankDetails(company);
   const notes = invoice.notes ?? company.invoiceNotes;
@@ -63,7 +64,7 @@ export function InvoicePreview({ company, client, contract, invoice, items }: Pr
 
       <div className="mb-4 grid grid-cols-1 gap-2 [@container_(min-width:240px)]:grid-cols-2 [@container_(min-width:375px)]:grid-cols-3 [&>*:last-child]:col-span-full [@container_(min-width:375px)]:[&>*:last-child]:col-span-1">
         <Party label={invoiceLabels.issuer} party={company} />
-        <Party label={invoiceLabels.client} party={client} billingContact />
+        <Party label={invoiceLabels.client} party={client} />
         <BillingCard label={invoiceLabels.billing}>
           {billing.map(({ label, value, emphasis }) => (
             <p key={label}>{label} : {emphasis ? <strong className="whitespace-nowrap text-[color:var(--invoice-ink)]">{value}</strong> : value}</p>

@@ -53,8 +53,8 @@ const logsDir = path.join(rootDir, "logs");
 if (!fs.existsSync(storageDir)) fs.mkdirSync(storageDir, { recursive: true });
 if (!fs.existsSync(logsDir)) fs.mkdirSync(logsDir, { recursive: true });
 
-// 3. Database schema push & Prisma generation
-run("npx prisma db push", "Initializing SQLite Database Schema");
+// 3. Schema changes are applied in the approved database maintenance window.
+run("npx prisma generate", "Generating the Prisma client");
 
 // 4. Build Next.js application
 run("npx next build", "Building Next.js Production Bundle");

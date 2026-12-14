@@ -2,6 +2,7 @@ import db from "@/lib/db";
 import { PaymentInput } from "@/schemas";
 import { calculateInvoicePaymentStatus, roundMoney } from "@/lib/financial";
 import type { Prisma } from "@prisma/client";
+import { invoiceTransaction } from "./invoice-record";
 
 export class PaymentService {
   /**
@@ -14,19 +15,28 @@ export class PaymentService {
     const record = async (tx: Prisma.TransactionClient) => {
       const invoice = await tx.invoice.findUnique({
         where: { id: data.invoiceId },
-        include: { payments: true },
+        include: { payments: true, correctionRoot: { include: { payments: true } } },
       });
 
       if (!invoice) throw new Error("Invoice not found");
-
-      // Calculate existing paid amount
-      const existingPaid = invoice.payments.reduce((sum, p) => sum + p.amount, 0);
+      if (invoice.isArchived || ["Draft", "Cancelled", "Superseded"].includes(invoice.status) || invoice.kind === "CreditNote") {
+        throw new Error("Choose an active issued invoice to record a payment.");
+      }
+      if (!Number.isFinite(paymentDate.getTime()) || !Number.isSafeInteger(Math.round(paymentAmount * 100)) || paymentAmount <= 0) {
+        throw new Error("Enter a valid payment amount and date.");
+      }
+      const ledger = invoice.correctionRoot ?? invoice;
+      const existingPaid = ledger.payments.reduce((sum, p) => sum + p.amount, 0);
       const newTotalPaid = roundMoney(existingPaid + paymentAmount);
+      if (newTotalPaid > invoice.total) throw new Error("The payment exceeds the outstanding balance.");
+      if (data.reference && ledger.payments.some(({ reference }) => reference === data.reference)) {
+        throw new Error("That payment reference is already recorded.");
+      }
 
       // Create payment
       const payment = await tx.payment.create({
         data: {
-          invoiceId: data.invoiceId,
+          invoiceId: ledger.id,
           amount: paymentAmount,
           paymentDate,
           paymentMethod: data.paymentMethod,
@@ -47,14 +57,14 @@ export class PaymentService {
       await tx.invoice.update({
         where: { id: invoice.id },
         data: {
-          status: paymentStatus.status,
+          status: paymentStatus.status === "Overdue" && newTotalPaid > 0 ? "PartiallyPaid" : paymentStatus.status,
           paymentDate: paymentStatus.status === "Paid" ? paymentDate : invoice.paymentDate,
         },
       });
 
       return payment;
     };
-    return transaction ? record(transaction) : db.$transaction(record);
+    return transaction ? record(transaction) : invoiceTransaction(({ tx }) => record(tx));
   }
 
   static async deletePayment(paymentId: string) {
@@ -65,6 +75,7 @@ export class PaymentService {
       });
 
       if (!payment) throw new Error("Payment not found");
+      if (payment.invoice.status === "Superseded") throw new Error("This payment is part of an approved correction and must be retained.");
 
       // Delete payment
       await tx.payment.delete({
@@ -116,6 +127,7 @@ export class PaymentService {
       });
 
       if (!payment) throw new Error("Payment not found");
+      if (payment.invoice.status === "Superseded") throw new Error("This payment is part of an approved correction and its receipt date is retained.");
 
       const updatedPayment = await tx.payment.update({
         where: { id: paymentId },
@@ -135,8 +147,10 @@ export class PaymentService {
   }
 
   static async getPayments(invoiceId?: string) {
+    const invoice = invoiceId ? await db.invoice.findUnique({ where: { id: invoiceId }, select: { correctionRootId: true, kind: true } }) : null;
+    if (invoice?.kind === "CreditNote") return [];
     return db.payment.findMany({
-      where: invoiceId ? { invoiceId } : undefined,
+      where: invoiceId ? { invoiceId: invoice?.correctionRootId ?? invoiceId } : undefined,
       orderBy: { paymentDate: "desc" },
       include: {
         invoice: {

@@ -42,7 +42,7 @@ export async function saveInvoiceAction(input: unknown) {
       fileInfo,
       {
         markAsPaid: parse.data.status === "Paid",
-        paymentDate: paymentDate || parse.data.issueDate,
+        paymentDate,
         paymentMethod: paymentMethod || "BankTransfer",
       }
     );
@@ -81,7 +81,7 @@ export async function attachInvoicePdfAction(invoiceId: string, formData: FormDa
   }
 }
 
-export async function createInvoiceAction(formData: unknown, options?: { autoSend?: boolean }) {
+export async function createInvoiceAction(formData: unknown) {
   await requireAuth();
   const parse = InvoiceSchema.safeParse(formData);
   if (!parse.success) {
@@ -89,9 +89,7 @@ export async function createInvoiceAction(formData: unknown, options?: { autoSen
   }
 
   try {
-    const invoice = await InvoiceService.createInvoice(parse.data, {
-      autoSend: options?.autoSend === true,
-    });
+    const invoice = await InvoiceService.createInvoice(parse.data);
     revalidatePath("/invoices");
     revalidatePath(`/clients/${invoice.clientId}`);
     if (invoice.contractId) revalidatePath(`/contracts/${invoice.contractId}`);

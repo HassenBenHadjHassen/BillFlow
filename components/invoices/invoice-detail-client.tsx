@@ -17,7 +17,6 @@ import {
   Clock,
   ExternalLink,
   FileCheck,
-  RotateCw,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -27,7 +26,6 @@ import { PaymentFormDialog } from "@/components/payments/payment-form-dialog";
 import {
   updateInvoiceStatusAction,
   attachInvoicePdfAction,
-  regeneratePdfAction,
   attachInvoiceToContractAction,
   updateInvoicePaymentDateAction,
 } from "@/actions/invoice.actions";
@@ -44,6 +42,8 @@ export function InvoiceDetailClient({
   availableContracts?: any[];
 }) {
   const router = useRouter();
+  const editable = invoice.status === "Draft" && !invoice.issuedAt && !invoice.isArchived && !invoice.payments?.length;
+  const recordable = !invoice.isArchived && !["Draft", "Cancelled", "Superseded", "Paid"].includes(invoice.status) && invoice.kind !== "CreditNote";
   const { toast } = useToast();
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
@@ -54,7 +54,6 @@ export function InvoiceDetailClient({
 
   const [paymentDialogOpen, setPaymentDialogOpen] = React.useState(false);
   const [isUploadingPdf, setIsUploadingPdf] = React.useState(false);
-  const [isRegenerating, setIsRegenerating] = React.useState(false);
 
   const [attachContractDialogOpen, setAttachContractDialogOpen] = React.useState(false);
   const [selectedContractId, setSelectedContractId] = React.useState(invoiceData.contractId || "");
@@ -187,21 +186,6 @@ export function InvoiceDetailClient({
     }
   };
 
-  const handleRegeneratePdf = async () => {
-    setIsRegenerating(true);
-    try {
-      const res = await regeneratePdfAction(invoice.id);
-      if (res.success) {
-        toast({ title: "PDF Generated", description: "Invoice PDF has been generated.", type: "success" });
-        router.refresh();
-      } else {
-        toast({ title: "Error", description: res.error, type: "error" });
-      }
-    } finally {
-      setIsRegenerating(false);
-    }
-  };
-
   const handleDeletePayment = async (paymentId: string) => {
     if (!confirm("Are you sure you want to remove this payment record? The invoice status will be recalculated.")) {
       return;
@@ -219,6 +203,10 @@ export function InvoiceDetailClient({
     switch (status) {
       case "Paid":
         return <Badge variant="success">Paid</Badge>;
+      case "Issued":
+        return <Badge>Issued</Badge>;
+      case "Superseded":
+        return <Badge variant="outline">Superseded</Badge>;
       case "Sent":
         return <Badge variant="indigo">Sent</Badge>;
       case "PartiallyPaid":
@@ -257,13 +245,13 @@ export function InvoiceDetailClient({
               {getStatusBadge(invoice.computedStatus || invoice.status)}
             </div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white mt-0.5">
-              Invoice #{invoice.invoiceNumber}
+              {invoice.kind === "CreditNote" ? "Credit note" : editable ? "Draft" : "Invoice"} #{invoice.invoiceNumber}
             </h1>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {invoice.computedStatus !== "Paid" && invoice.status !== "Cancelled" && (
+          {recordable && (
             <Button
               onClick={() => setPaymentDialogOpen(true)}
               className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm"
@@ -272,7 +260,7 @@ export function InvoiceDetailClient({
             </Button>
           )}
 
-          {(invoiceData.status === "Paid" || invoiceData.paymentDate) && (
+          {(invoiceData.status === "Paid" || invoiceData.paymentDate) && invoice.kind === "Invoice" && invoice.status !== "Superseded" && invoice.payments?.length > 0 && (
             <Button
               variant="outline"
               size="sm"
@@ -301,28 +289,28 @@ export function InvoiceDetailClient({
                   <ExternalLink className="h-3.5 w-3.5" /> Open / Download PDF
                 </Button>
               </a>
-              <Button
+              {editable && <Button
                 variant="outline"
                 size="sm"
                 onClick={() => fileInputRef.current?.click()}
                 isLoading={isUploadingPdf}
                 className="gap-1.5"
               >
-                <UploadCloud className="h-3.5 w-3.5" /> Replace PDF
-              </Button>
+                <UploadCloud className="h-3.5 w-3.5" /> Replace draft PDF
+              </Button>}
             </>
-          ) : (
+          ) : editable ? (
             <Button
               size="sm"
               onClick={() => fileInputRef.current?.click()}
               isLoading={isUploadingPdf}
               className="gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white"
             >
-              <UploadCloud className="h-3.5 w-3.5" /> Attach Invoice PDF
+              <UploadCloud className="h-3.5 w-3.5" /> Attach draft PDF
             </Button>
-          )}
+          ) : null}
 
-          <Button
+          {editable && <Button
             variant="outline"
             size="sm"
             onClick={() => setAttachContractDialogOpen(true)}
@@ -330,28 +318,12 @@ export function InvoiceDetailClient({
           >
             <FileCheck className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
             <span>{invoiceData.contract ? "Change Contract" : "Attach to Contract"}</span>
-          </Button>
+          </Button>}
 
-          {invoiceData.status === "Draft" && (
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => handleStatusChange("Sent")}
-              className="text-xs"
-            >
-              Mark as Sent
-            </Button>
-          )}
-
-          {invoiceData.status !== "Cancelled" && invoiceData.status !== "Paid" && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => handleStatusChange("Cancelled")}
-              className="text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs"
-            >
-              Cancel
-            </Button>
+          {invoiceData.status === "Issued" && invoiceData.kind !== "CreditNote" && (
+            <Button size="sm" variant="outline" type="button" onClick={() => {
+              if (window.confirm("Confirm that this invoice was delivered to the client?")) void handleStatusChange("Sent");
+            }}>Record delivery</Button>
           )}
         </div>
       </div>
@@ -660,7 +632,7 @@ export function InvoiceDetailClient({
               Every applied payment transaction and payment method.
             </CardDescription>
           </div>
-          {invoice.computedStatus !== "Paid" && invoice.status !== "Cancelled" && (
+          {recordable && (
             <Button
               size="sm"
               onClick={() => setPaymentDialogOpen(true)}

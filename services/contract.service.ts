@@ -1,4 +1,5 @@
 import db from "@/lib/db";
+import { revenueInvoices } from "@/lib/invoice-accounting";
 import { ContractInput, RenewContractInput } from "@/schemas";
 import { roundMoney } from "@/lib/financial";
 import { differenceInCalendarDays } from "date-fns";
@@ -75,7 +76,7 @@ export class ContractService {
         client: true,
         recurringBilling: true,
         invoices: {
-          where: { isArchived: false },
+          where: revenueInvoices,
           select: { id: true, total: true, status: true, payments: { select: { amount: true } } },
         },
       },
@@ -132,14 +133,14 @@ export class ContractService {
 
     const enrichedInvoices = contract.invoices.map((inv) => {
       const paid = inv.payments.reduce((s, p) => s + p.amount, 0);
-      if (inv.status !== "Cancelled") {
+      if (!inv.correctionRootId && !["Draft", "Cancelled"].includes(inv.status)) {
         totalInvoiced += inv.total;
         totalPaid += paid;
       }
       return {
         ...inv,
         amountPaid: roundMoney(paid),
-        remainingBalance: Math.max(0, roundMoney(inv.total - paid)),
+        remainingBalance: inv.status === "Superseded" ? 0 : Math.max(0, roundMoney(inv.total - paid)),
       };
     });
 
@@ -198,7 +199,13 @@ export class ContractService {
           amount: data.amount,
           currency: data.currency || "EUR",
           billingFrequency: data.billingFrequency,
-          paymentTerms: data.paymentTerms || 30,
+          paymentTerms: data.paymentTerms,
+          issuerId: data.issuerId,
+          vatTreatment: data.vatTreatment,
+          invoiceTaxRate: data.invoiceTaxRate,
+          purchaseOrder: data.purchaseOrder,
+          earlyDiscount: data.earlyDiscount,
+          latePenaltyRate: data.latePenaltyRate,
           status: data.status || "Active",
           signedDate,
           notes: data.notes || null,
@@ -301,6 +308,12 @@ export class ContractService {
         ...(data.currency && { currency: data.currency }),
         ...(data.billingFrequency && { billingFrequency: data.billingFrequency }),
         ...(data.paymentTerms !== undefined && { paymentTerms: data.paymentTerms }),
+        issuerId: data.issuerId,
+        vatTreatment: data.vatTreatment,
+        invoiceTaxRate: data.invoiceTaxRate,
+        purchaseOrder: data.purchaseOrder,
+        earlyDiscount: data.earlyDiscount,
+        latePenaltyRate: data.latePenaltyRate,
         ...(data.status && { status: data.status }),
         ...(data.signedDate !== undefined && { signedDate: data.signedDate ? new Date(data.signedDate) : null }),
         ...(data.notes !== undefined && { notes: data.notes }),
@@ -352,6 +365,11 @@ export class ContractService {
           currency: oldContract.currency,
           billingFrequency: data.billingFrequency,
           paymentTerms: data.paymentTerms,
+          issuerId: oldContract.issuerId,
+          vatTreatment: oldContract.vatTreatment,
+          invoiceTaxRate: oldContract.invoiceTaxRate,
+          earlyDiscount: oldContract.earlyDiscount,
+          latePenaltyRate: oldContract.latePenaltyRate,
           status: "Active",
           notes: data.notes || `Renewed from ${oldContract.contractNumber}`,
           previousContractId: oldContract.id,

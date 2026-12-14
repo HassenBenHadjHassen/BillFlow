@@ -14,7 +14,7 @@ const TEXT_TYPES = ["text/plain", "text/csv", "application/vnd.ms-excel"];
 
 export class DocumentReadError extends Error {}
 
-async function readVaultFile(storagePath: string) {
+export async function readVaultFile(storagePath: string) {
   const root = await realpath(StorageService.resolveStoragePath("."));
   const file = await realpath(StorageService.resolveStoragePath(storagePath));
   const relative = path.relative(root, file);
@@ -85,6 +85,31 @@ async function readPdf(file: Buffer, page: number) {
 
     const lastPage = pages[pages.length - 1].num;
     return { text, usedOcr: scanned.length > 0, lastPage, total };
+  } finally {
+    await parser.destroy();
+  }
+}
+
+export async function readFullInvoicePdf(file: Buffer) {
+  const parser = new PDFParse({ data: new Uint8Array(file), isEvalSupported: false, verbosity: 0 });
+  try {
+    const { pages, total } = await parser.getText();
+    if (!pages.length || pages.length !== total) throw new DocumentReadError("The PDF could not be inspected in full.");
+    const scanned = pages.filter(({ text }) => text.replace(/[^\p{L}\p{N}]/gu, "").length < 20);
+    const recognized = new Map<number, string>();
+    if (scanned.length) {
+      await withOcr(async (recognize) => {
+        for (const { num } of scanned) {
+          const rendered = await parser.getScreenshot({ partial: [num], desiredWidth: 1600, imageDataUrl: false });
+          recognized.set(num, await recognize(rendered.pages[0].data));
+        }
+      });
+    }
+    return {
+      text: pages.map(({ num, text }) => recognized.get(num) ?? text).join("\n"),
+      usedOcr: scanned.length > 0,
+      incomplete: scanned.some(({ num }) => !recognized.get(num)?.trim()),
+    };
   } finally {
     await parser.destroy();
   }

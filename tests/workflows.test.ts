@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import db from "@/lib/db";
 import { ClientService } from "@/services/client.service";
 import { ContractService } from "@/services/contract.service";
@@ -12,8 +12,17 @@ describe("End-to-End Business Workflows", () => {
   let clientId: string;
   let contractId: string;
   let invoiceId: string;
+  let issuerId: string;
 
   beforeAll(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-15T12:00:00Z"));
+    const issuer = await db.invoiceIssuer.create({ data: {
+      legalName: "Workflow test issuer", legalForm: "EI", companyName: "Workflow test issuer", country: "France", businessSize: "Micro",
+      address: "2 rue du test", city: "Paris", postalCode: "75001", siret: "10000000900017", siren: "100000009",
+      earlyDiscount: "néant", sequencePrefix: "WORKFLOW", cutoverApprovedAt: new Date("2026-12-15"),
+    } });
+    issuerId = issuer.id;
     // Setup test environment
     const user = await db.user.findFirst();
     if (!user) {
@@ -30,6 +39,7 @@ describe("End-to-End Business Workflows", () => {
   afterAll(async () => {
     // Disconnect cleanly
     await db.$disconnect();
+    vi.useRealTimers();
   });
 
   it("WORKFLOW 1: Client -> Contract -> Monthly Recurring -> Invoice -> Payment -> Paid", async () => {
@@ -38,6 +48,7 @@ describe("End-to-End Business Workflows", () => {
       companyName: "Workflow Test Client Corp",
       email: "workflow@testclient.com",
       country: "France",
+      customerType: "Business", address: "1 rue de l'exemple", postalCode: "75001", city: "Paris",
     });
     clientId = client.id;
     expect(client.id).toBeDefined();
@@ -46,6 +57,7 @@ describe("End-to-End Business Workflows", () => {
     const contract = await ContractService.createContract({
       clientId: client.id,
       title: "Full-Stack Maintenance Agreement",
+      issuerId,
       contractNumber: `CTR-WF-${Date.now()}`,
       startDate: new Date().toISOString().split("T")[0],
       amount: 2500,
@@ -66,7 +78,7 @@ describe("End-to-End Business Workflows", () => {
     expect(recurring?.amount).toBe(2500);
 
     // 3. Generate invoice
-    const invoice = await InvoiceService.createInvoice({
+    const draft = await InvoiceService.createInvoice({
       clientId: client.id,
       contractId: contract.id,
       issueDate: new Date().toISOString().split("T")[0],
@@ -80,12 +92,14 @@ describe("End-to-End Business Workflows", () => {
           taxRate: 0,
         },
       ],
-    }, { autoSend: true });
+      issuerId, vatTreatment: "Franchise", serviceDate: "2026-12-15", operationType: "Services", purchaseOrderRequired: false,
+    });
+    const invoice = await InvoiceService.updateInvoiceStatus(draft.id, "Issued");
     invoiceId = invoice.id;
 
     expect(invoice.total).toBe(2500); // No VAT
-    expect(invoice.status).toBe("Sent");
-    expect(invoice.invoiceNumber).toMatch(/^F[0-9]{8}-WORKFLOW$/);
+    expect(invoice.status).toBe("Issued");
+    expect(invoice.invoiceNumber).toBe("WORKFLOW-000001");
 
     // 4. Record full payment
     const payment = await PaymentService.recordPayment({
@@ -216,9 +230,10 @@ describe("End-to-End Business Workflows", () => {
       companyName: "Partial Payment Client",
       email: "partial@test.com",
       country: "France",
+      customerType: "Business", address: "1 rue de l'exemple", postalCode: "75001", city: "Paris",
     });
 
-    const invoice = await InvoiceService.createInvoice({
+    const draft = await InvoiceService.createInvoice({
       clientId: client.id,
       issueDate: new Date().toISOString().split("T")[0],
       dueDate: addDays(new Date(), 20).toISOString().split("T")[0],
@@ -231,7 +246,9 @@ describe("End-to-End Business Workflows", () => {
           taxRate: 0, // total 1000
         },
       ],
-    }, { autoSend: true });
+      issuerId, vatTreatment: "Franchise", serviceDate: "2026-12-15", operationType: "Services", purchaseOrderRequired: false,
+    });
+    const invoice = await InvoiceService.updateInvoiceStatus(draft.id, "Issued");
 
     // 2. Record first installment of 500
     await PaymentService.recordPayment({
