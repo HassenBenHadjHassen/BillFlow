@@ -249,7 +249,7 @@ model Invoice {
   corrections        InvoiceCorrection[] @relation("CorrectedInvoice")
   replacementFor     InvoiceCorrection?  @relation("ReplacementInvoice")
   creditFor          InvoiceCorrection?  @relation("CorrectionCreditNote")
-  paymentRequest     ContractPaymentRequest?
+  paymentRequests    ContractPaymentRequest[]
   installmentReview HistoricalInstallmentReview?
 
   @@unique([issuerId, sequenceNumber])
@@ -285,19 +285,42 @@ model InvoiceItem {
   @@index([invoiceId])
 }
 
+enum ContractPaymentRequestStatus {
+  Pending
+  PartiallyPaid
+  Paid
+  Cancelled
+}
+
 model ContractPaymentRequest {
-  id              String   @id @default(cuid())
-  invoiceId       String   @unique
-  invoice         Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
-  contractId      String
-  contract        Contract @relation(fields: [contractId], references: [id], onDelete: Restrict)
-  installmentKey  String   @unique
-  reference       String   @unique
-  snapshot        Json
-  receiptDate     DateTime?
-  receiptReference String? @unique
-  receiptEvidence String?
-  createdAt       DateTime @default(now())
+  id                   String   @id @default(cuid())
+  invoiceId            String
+  invoice              Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  contractId           String
+  contract             Contract @relation(fields: [contractId], references: [id], onDelete: Restrict)
+  installmentKey       String
+  activeInstallmentKey String?  @unique
+  reference            String   @unique
+  snapshot             Json
+  status               ContractPaymentRequestStatus @default(Pending)
+  cancelledAt          DateTime?
+  createdAt            DateTime @default(now())
+  receipts             ContractAdvanceReceipt[]
+
+  @@index([invoiceId])
+  @@index([contractId, installmentKey])
+}
+
+model ContractAdvanceReceipt {
+  id               String                 @id @default(cuid())
+  paymentRequestId String
+  paymentRequest   ContractPaymentRequest @relation(fields: [paymentRequestId], references: [id], onDelete: Restrict)
+  amount           Float
+  receivedOn       DateTime
+  reference        String?                @unique
+  evidence         String?
+
+  @@index([paymentRequestId, receivedOn])
 }
 
 model HistoricalInstallmentReview {

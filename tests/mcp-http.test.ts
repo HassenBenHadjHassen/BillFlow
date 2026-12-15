@@ -297,12 +297,14 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
     "list_invoice_issuers", "get_invoice_audit", "preview_invoice_correction", "get_invoice_correction_history",
     "get_application_settings", "get_configuration_schema", "get_effective_configuration", "get_configuration_history", "preview_configuration_changes",
     "get_invoice_issuer", "get_client", "get_contract_invoice_terms", "list_payment_rate_periods", "preview_numbering_cutover", "check_configuration_readiness",
-    "preview_invoice", "list_trashed_invoices", "get_payment_request", "list_recurring_draft_schedules", "preview_invoice_reminder",
+    "preview_invoice", "list_trashed_invoices", "get_payment_request", "get_contract_payment_request", "list_contract_payment_requests",
+    "preview_invoice_deletion", "list_recurring_draft_schedules", "preview_invoice_reminder",
     "configure_recurring_draft_schedule", "prepare_recurring_draft", "classify_document",
     "create_contract", "update_contract", "create_client", "create_invoice", "update_invoice", "set_invoice_trash",
+    "delete_invoice", "bulk_delete_invoices", "restore_invoice",
     "apply_invoice_correction", "regenerate_draft_invoice_pdf", "issue_invoice",
     "create_replacement_invoice", "create_credit_note", "create_quote", "prepare_installment_invoice", "create_contract_payment_request",
-    "record_contract_advance", "review_historical_installment", "record_payment", "send_invoice", "upload_document",
+    "record_contract_advance", "cancel_contract_payment_request", "review_historical_installment", "record_payment", "send_invoice", "upload_document",
     "apply_configuration_changes", "create_invoice_issuer", "update_invoice_issuer", "update_client", "update_contract_invoice_terms",
     "create_payment_rate_period", "update_payment_rate_period", "approve_numbering_cutover",
     "update_application_settings", "reset_configuration_defaults", "set_billing_preferences", "archive_invoice_issuer",
@@ -318,9 +320,10 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
     "create_client", "create_invoice", "update_invoice", "set_invoice_trash", "regenerate_draft_invoice_pdf", "issue_invoice",
     "prepare_installment_invoice", "create_contract_payment_request", "record_contract_advance", "review_historical_installment",
     "create_replacement_invoice", "create_credit_note", "send_invoice", ...configurationWrites,
+    "delete_invoice", "bulk_delete_invoices", "restore_invoice", "cancel_contract_payment_request",
   ]);
   const writes = result.tools.filter((tool: { annotations: { readOnlyHint: boolean } }) => !tool.annotations.readOnlyHint);
-  expect(writes).toHaveLength(34);
+  expect(writes).toHaveLength(38);
   for (const { name, inputSchema, _meta } of writes) {
     expect(_meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE, MCP_WRITE_SCOPE] }]);
     expect(inputSchema.additionalProperties, name).toBe(false);
@@ -415,7 +418,8 @@ it("creates records with write consent, replays writes safely, and reads the res
     earlyDiscount: "néant", paymentMethod: "BankTransfer", sequencePrefix: `MCP-${suffix.toUpperCase()}`, cutoverApprovedAt: new Date("2026-12-15"),
   } });
   const operations = ["create_client", "create_invoice", "update_invoice", "move-draft-to-trash",
-    "restore-draft", "issue_invoice", "create_quote", "upload_document", "record_payment"];
+    "restore-draft", "issue_invoice", "create_quote", "upload_document", "record_payment", "delete_invoice", "restore_invoice",
+    "bulk_delete_invoices", "cancel_contract_payment_request"];
   let invoiceId: string | undefined;
   try {
     const clients = await call("list_clients", { query: suffix });
@@ -484,14 +488,83 @@ it("creates records with write consent, replays writes safely, and reads the res
     expect(await call("record_payment", { ...payment, requestId: request("overpayment"), amount: 250 }, true)).toMatchObject({ text: expect.stringContaining("remaining balance") });
     const summary = await call("get_financial_summary", { startDate: "2026-12-01", endDate: "2026-12-31" });
     expect(summary.totals).toContainEqual({ currency: "XTS", invoiced: 300, collected: 100, outstanding: 200, overdue: 200, invoiceCount: 1, paymentCount: 1 });
+
+    const contract = await db.contract.create({ data: { clientId: client.id, title: "Lifecycle fixture", contractNumber: `CTR-${suffix}`,
+      startDate: new Date("2026-12-01"), amount: 1000 } });
+    const seedInvoice = (name: string, status = "Draft") => db.invoice.create({ data: {
+      clientId: client.id, contractId: contract.id, invoiceNumber: `${name}-${suffix}`, status, total: 500,
+      issueDate: new Date("2026-12-15"), dueDate: new Date("2026-12-22"),
+    } });
+    const seedRequest = (draftId: string, slot: number, referenceSuffix = String(slot)) => {
+      const installmentKey = `${contract.id}:2026-12-01:${slot}`;
+      return db.contractPaymentRequest.create({ data: { invoiceId: draftId, contractId: contract.id, installmentKey,
+        activeInstallmentKey: installmentKey, reference: `DP-20261215-${suffix}-${referenceSuffix}`,
+        snapshot: { invoice: { total: 500, currency: "EUR" } } } });
+    };
+    const linkedDraft = await seedInvoice("LINKED");
+    const linkedRequest = await seedRequest(linkedDraft.id, 1);
+    expect(await call("get_contract_payment_request", { reference: linkedRequest.reference })).toMatchObject({
+      id: linkedRequest.id, status: "Pending", amountReceived: 0,
+    });
+    const preview = await call("preview_invoice_deletion", { invoiceId: linkedDraft.id });
+    expect(preview.invoices).toMatchObject([{ id: linkedDraft.id, cancelPaymentRequest: true, blocker: null }]);
+    const deletion = { invoiceId: linkedDraft.id, requestId: request("delete_invoice"), confirmed: true, previewToken: preview.previewToken };
+    await call("delete_invoice", { ...deletion, confirmed: false, cancelUnpaidRequests: true }, true);
+    expect(await call("delete_invoice", deletion, true)).toMatchObject({ text: expect.stringContaining("Approve cancellation") });
+    const deleted = await call("delete_invoice", { ...deletion, cancelUnpaidRequests: true });
+    expect(deleted).toMatchObject({ inTrash: true, cancelledPaymentRequestId: linkedRequest.id, paymentRequest: { status: "Cancelled" } });
+    expect(await call("delete_invoice", { ...deletion, cancelUnpaidRequests: true })).toEqual(deleted);
+    expect(await db.configurationAudit.count({ where: { entityId: linkedRequest.id, operation: "cancel_contract_payment_request" } })).toBe(1);
+    expect((await call("list_trashed_invoices", {})).invoices).toContainEqual(expect.objectContaining({ id: linkedDraft.id }));
+    expect(await call("restore_invoice", { invoiceId: linkedDraft.id, requestId: request("restore_invoice"), confirmed: true })).toMatchObject({ inTrash: false });
+    expect(await call("get_payment_request", { invoiceId: linkedDraft.id })).toMatchObject({ id: linkedRequest.id, status: "Cancelled" });
+
+    const standalone = await seedRequest(linkedDraft.id, 1, "NEW");
+    const cancellation = { paymentRequestId: standalone.id, requestId: request("cancel_contract_payment_request"), confirmed: true };
+    const cancelled = await call("cancel_contract_payment_request", cancellation);
+    expect(cancelled).toMatchObject({ status: "Cancelled" });
+    expect(await call("cancel_contract_payment_request", cancellation)).toEqual(cancelled);
+    expect((await call("list_contract_payment_requests", { invoiceId: linkedDraft.id, status: "Cancelled" })).requests).toHaveLength(2);
+
+    const bulkDraft = await seedInvoice("BULK");
+    const bulkRequest = await seedRequest(bulkDraft.id, 2);
+    const partlyPaid = await seedInvoice("PARTIAL");
+    const partialRequest = await seedRequest(partlyPaid.id, 3);
+    await db.contractPaymentRequest.update({ where: { id: partialRequest.id }, data: { status: "PartiallyPaid", receipts: { create: {
+      amount: 200, receivedOn: new Date("2026-12-15"), reference: `${partialRequest.reference}-RECEIPT`, evidence: "Verified bank transfer",
+    } } } });
+    const statuses = ["Draft", "Cancelled", "PartiallyPaid"];
+    const stale = await call("preview_invoice_deletion", { statuses });
+    const cancelledInvoice = await seedInvoice("CANCELLED", "Cancelled");
+    const bulk = { statuses, requestId: request("bulk_delete_invoices"), confirmed: true, cancelUnpaidRequests: true };
+    expect(await call("bulk_delete_invoices", { ...bulk, previewToken: stale.previewToken }, true)).toMatchObject({ text: expect.stringContaining("changed") });
+    expect(await db.invoice.findUnique({ where: { id: bulkDraft.id } })).toMatchObject({ isArchived: false });
+    const reviewed = await call("preview_invoice_deletion", { statuses });
+    expect(reviewed.invoices).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: cancelledInvoice.id, blocker: null }),
+      expect.objectContaining({ id: bulkDraft.id, cancelPaymentRequest: true }),
+      expect.objectContaining({ id: partlyPaid.id, blocker: expect.stringContaining("200.00 EUR of 500.00 EUR") }),
+      expect.objectContaining({ id: invoiceId, blocker: expect.stringContaining("Only unissued drafts") }),
+    ]));
+    const batch = await call("bulk_delete_invoices", { ...bulk, previewToken: reviewed.previewToken });
+    expect(batch.moved).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: linkedDraft.id, inTrash: true }),
+      expect.objectContaining({ id: cancelledInvoice.id, inTrash: true }),
+      expect.objectContaining({ id: bulkDraft.id, cancelledPaymentRequestId: bulkRequest.id }),
+    ]));
+    expect(batch.blocked).toContainEqual(expect.objectContaining({ id: partlyPaid.id }));
+    expect(await call("bulk_delete_invoices", { ...bulk, previewToken: reviewed.previewToken })).toEqual(batch);
+    expect(await db.contractAdvanceReceipt.count({ where: { paymentRequestId: partialRequest.id } })).toBe(1);
+    expect(await db.payment.count({ where: { invoiceId } })).toBe(1);
   } finally {
     const documents = await db.document.findMany({ where: { clientId: client.id }, select: { storagePath: true } });
     await Promise.all(documents.map(({ storagePath }) => StorageService.deleteFile(storagePath)));
     await db.document.deleteMany({ where: { clientId: client.id } });
-    if (invoiceId) {
-      await db.payment.deleteMany({ where: { invoiceId } });
-      await db.invoice.delete({ where: { id: invoiceId } });
-    }
+    await db.contractAdvanceReceipt.deleteMany({ where: { paymentRequest: { invoice: { clientId: client.id } } } });
+    await db.contractPaymentRequest.deleteMany({ where: { invoice: { clientId: client.id } } });
+    await db.payment.deleteMany({ where: { invoice: { clientId: client.id } } });
+    await db.invoice.deleteMany({ where: { clientId: client.id } });
+    await db.contract.deleteMany({ where: { clientId: client.id } });
     await db.client.delete({ where: { id: client.id } });
     await db.invoiceIssuer.delete({ where: { id: issuer.id } });
     const operationIds = operations.map((tool) => operationId(tool, request(tool)));

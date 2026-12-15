@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { setInvoiceTrashAction } from "@/actions/invoice.actions";
+import { bulkDeleteInvoicesAction, previewBulkInvoiceDeletionAction, setInvoiceTrashAction } from "@/actions/invoice.actions";
 import db from "@/lib/db";
 import { InvoiceService } from "@/services/invoice.service";
 import { PaymentService } from "@/services/payment.service";
@@ -47,4 +47,24 @@ it("moves drafts and cancelled invoices to Trash and restores their records and 
   expect((await InvoiceService.getInvoices()).find(({ id }) => id === cancelled.id)?.computedStatus).toBe("Cancelled");
   expect((await db.configurationAudit.findMany({ where: { entityId: cancelled.id }, select: { operation: true } }))
     .map(({ operation }) => operation).sort()).toEqual(["move_invoice_to_trash", "restore_invoice"]);
+});
+
+it("previews dashboard bulk deletion by status before moving only approved invoices", async () => {
+  const client = await db.client.create({ data: { companyName: "Bulk trash client", email: "bulk-trash@example.invalid" } });
+  const seed = (status: string) => db.invoice.create({ data: { clientId: client.id, status, invoiceNumber: `BULK-${status}`,
+    issueDate: new Date("2026-12-15"), dueDate: new Date("2026-12-30"), total: 250,
+    issuedAt: status === "Draft" ? null : new Date("2026-12-15") } });
+  const draft = await seed("Draft");
+  const cancelled = await seed("Cancelled");
+  const paid = await seed("Paid");
+  const preview = await previewBulkInvoiceDeletionAction(["Draft", "Cancelled"]);
+  expect(preview).toMatchObject({ success: true });
+  if (!preview.success) throw new Error(preview.error);
+  expect(preview.invoices.map(({ id }) => id)).toEqual(expect.arrayContaining([draft.id, cancelled.id]));
+  expect(preview.invoices.map(({ id }) => id)).not.toContain(paid.id);
+  expect(await bulkDeleteInvoicesAction(["Draft", "Cancelled"], preview.previewToken, false, false)).toMatchObject({ success: false });
+  expect(await bulkDeleteInvoicesAction(["Cancelled"], preview.previewToken, false, true)).toMatchObject({ success: false });
+  expect(await bulkDeleteInvoicesAction(["Draft", "Cancelled"], preview.previewToken, false, true)).toMatchObject({ success: true });
+  expect(await db.invoice.count({ where: { id: { in: [draft.id, cancelled.id] }, isArchived: true } })).toBe(2);
+  expect(await db.invoice.findUnique({ where: { id: paid.id } })).toMatchObject({ status: "Paid", isArchived: false });
 });

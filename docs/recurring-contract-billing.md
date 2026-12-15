@@ -58,6 +58,14 @@ The production draft has not been opened or modified by this implementation. The
 ## Implementation map
 
 - Policy, schema and migration live in `lib/contract-billing.ts`, `schemas/index.ts`, `prisma/schema.prisma` and `prisma/recurring-contract-billing-upgrade.sql`.
+
+## Payment requests and invoice Trash
+
+An unpaid request can be cancelled from the invoice. Deleting its draft offers to cancel the request and move the invoice to Trash together. The original request keeps its reference and history. Restoring the draft leaves the request cancelled. Partially paid requests show the recorded receipts and remaining balance. Once the full advance has been received, review the draft and issue it to reconcile the receipts into the invoice ledger. If an advance is being refunded, reconcile the refund with the accountant against those receipts.
+
+In MCP, call `preview_invoice_deletion` with an `invoiceId` or with `statuses` such as `["Draft", "Cancelled"]`. Review the affected records, blockers, and unpaid requests with the owner. Pass the returned `previewToken`, the same invoice ID or statuses, and `confirmed: true` to `delete_invoice` or `bulk_delete_invoices`. Set `cancelUnpaidRequests: true` when the owner approved those cancellations. A changed preview requires fresh review. Reuse the same `requestId` and arguments for a retry. Use `get_contract_payment_request` or `list_contract_payment_requests` to review requests, `cancel_contract_payment_request` to cancel an unpaid request on its own, and `list_trashed_invoices` and `restore_invoice` to recover an invoice. `get_payment_request` and `set_invoice_trash` remain available for existing clients.
+
+For an existing SQLite install, apply [the payment request lifecycle upgrade](../prisma/contract-payment-request-lifecycle-upgrade.sql) once after the recurring billing SQL, before starting the updated build. Rehearse on a copy of the database. The upgrade retains request references and snapshots and migrates each recorded receipt to the advance receipt ledger. A fresh database can use the current Prisma schema directly.
 - The shared paths are `services/contract-billing.service.ts`, `services/payment-request.service.ts`, `services/invoice-record.ts`, `services/invoice-issuance.service.ts` and the existing contract, invoice, payment, correction and PDF services. Reporting uses `lib/invoice-accounting.ts`, `services/dashboard.service.ts`, `services/report.service.ts` and the MCP financial summary.
 - Dashboard, JSON and connector changes are under `components/contracts`, `components/invoices`, `actions`, `app/api` and `lib/mcp`. Tests exercise completed and advance billing, €600 plus €500 consumption, taxable supplements and discounts, historical review, receipts and final deduction, invoice numbering, HTTP/stdio schemas, and confirmation and permission checks.
 

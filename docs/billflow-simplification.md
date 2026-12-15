@@ -23,9 +23,9 @@ Use the authenticated HTTP MCP endpoint for owner configuration. The local stdio
 | Issuers and numbering | `list_invoice_issuers`, `get_invoice_issuer`, `create_invoice_issuer`, `update_invoice_issuer`, `archive_invoice_issuer`, `preview_numbering_cutover`, `approve_numbering_cutover` |
 | Clients and contracts | `list_clients`, `get_client`, `create_client`, `update_client`, `create_contract`, `update_contract`, `get_contract_invoice_terms`, `update_contract_invoice_terms` |
 | Rates and PDF preferences | `list_payment_rate_periods`, `create_payment_rate_period`, `update_payment_rate_period`, `set_billing_preferences`, `update_invoice_issuer` |
-| Invoices and quotes | `create_invoice`, `update_invoice`, `preview_invoice`, `check_invoice_compliance`, `regenerate_draft_invoice_pdf`, `issue_invoice`, `list_trashed_invoices`, `set_invoice_trash`, `create_quote`, `search`, `fetch` |
+| Invoices and quotes | `create_invoice`, `update_invoice`, `preview_invoice`, `check_invoice_compliance`, `regenerate_draft_invoice_pdf`, `issue_invoice`, `preview_invoice_deletion`, `delete_invoice`, `bulk_delete_invoices`, `list_trashed_invoices`, `restore_invoice`, `create_quote`, `search`, `fetch` |
 | Recurring drafts and installments | `list_recurring_draft_schedules`, `configure_recurring_draft_schedule`, `prepare_recurring_draft`, `list_contract_installments`, `prepare_installment_invoice`, `review_historical_installment` |
-| Payments and requests | `record_payment`, `create_contract_payment_request`, `get_payment_request`, `record_contract_advance` |
+| Payments and requests | `record_payment`, `create_contract_payment_request`, `get_contract_payment_request`, `list_contract_payment_requests`, `record_contract_advance`, `cancel_contract_payment_request` |
 | Corrections and historical data | `get_invoice_audit`, `preview_invoice_correction`, `apply_invoice_correction`, `get_invoice_correction_history`, `create_replacement_invoice`, `create_credit_note` |
 | Delivery and reminders | `preview_invoice_reminder`, `send_invoice`, `set_billing_preferences` for email templates and reminder timing |
 | Documents | `upload_document`, `classify_document`, `search`, `fetch` |

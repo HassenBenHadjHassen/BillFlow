@@ -1,5 +1,6 @@
 import { InvoiceComplianceError, frenchDate } from "@/lib/invoice-compliance";
 import { invoiceInclude, invoiceTransaction, isDraft, persistInvoicePdf, prepareInvoiceDocument, type InvoiceRecord, type InvoiceTransaction } from "./invoice-record";
+import { requestReceipts } from "./payment-request.service";
 
 export class InvoiceIssuanceService {
   static async issue(id: string, transaction?: InvoiceTransaction) {
@@ -34,18 +35,20 @@ export class InvoiceIssuanceService {
     data.invoice = { ...data.invoice, invoiceNumber, issueDate: day, status: "Issued", showUnitPrice: true };
     if (data.legal) data.legal.correctionNotice = correctionNotice;
     const pdf = await persistInvoicePdf(record, data, context);
-    const receipt = record.billingMode === "AdvancePayment" ? await tx.contractPaymentRequest.findUniqueOrThrow({ where: { invoiceId: record.id } }) : null;
-    if (receipt) {
-      await tx.payment.create({ data: {
-        invoiceId: record.id, paymentDate: receipt.receiptDate!, reference: receipt.receiptReference,
-        amount: record.total, paymentMethod: data.invoice.paymentMethod ?? "Other",
-        notes: `Versement contractuel ${receipt.reference}`,
-      } });
+    const request = record.billingMode === "AdvancePayment" ? await tx.contractPaymentRequest.findFirstOrThrow({
+      where: { invoiceId: record.id, status: "Paid" }, include: { receipts: requestReceipts },
+    }) : null;
+    if (request) {
+      await tx.payment.createMany({ data: request.receipts.map((receipt) => ({
+        invoiceId: record.id, paymentDate: receipt.receivedOn, reference: receipt.reference,
+        amount: receipt.amount, paymentMethod: data.invoice.paymentMethod ?? "Other",
+        notes: `Versement contractuel ${request.reference}`,
+      })) });
     }
     return tx.invoice.update({
       where: { id: record.id },
       data: {
-        status: receipt ? "Paid" : "Issued", paymentDate: receipt?.receiptDate, issuedAt: now, issueDate: day, invoiceNumber, sequenceNumber, showUnitPrice: true,
+        status: request ? "Paid" : "Issued", paymentDate: request?.receipts.at(-1)?.receivedOn, issuedAt: now, issueDate: day, invoiceNumber, sequenceNumber, showUnitPrice: true,
         draftReference: record.draftReference ?? record.invoiceNumber,
         issuerId, vatTreatment: document.vatTreatment, operationType: data.invoice.operationType,
         pdfUrl: pdf.fileUrl, pdfSha256: pdf.sha256,

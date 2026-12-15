@@ -7,7 +7,7 @@ import type { InvoiceRecord } from "./invoice-record";
 import { auditConfiguration, type ConfigurationActor } from "./configuration-audit.service";
 import type { HistoricalInstallmentFields } from "@/schemas";
 import type { z } from "zod";
-import type { PaymentRequestSnapshot } from "./payment-request.service";
+import { paymentRequestSummary, requestReceipts, type PaymentRequestSnapshot } from "./payment-request.service";
 
 type PlannedContract = Pick<NonNullable<InvoiceRecord["contract"]>, "id" | "currency" | "recurringInvoiceTerms" |
   "startDate" | "endDate" | "status" | "isArchived" | "paymentTerms">;
@@ -99,12 +99,14 @@ export async function getInstallmentPlan(contractId: string, day: string) {
   if (!plan) throw new Error("Choose a date covered by reviewed recurring invoice terms.");
   const requests = await db.contractPaymentRequest.findMany({
     where: { contractId, installmentKey: { startsWith: installmentKey(contractId, plan.start, "") } },
-    select: { id: true, reference: true, invoiceId: true, installmentKey: true, receiptDate: true },
+    include: { receipts: requestReceipts }, orderBy: [{ createdAt: "desc" }, { id: "asc" }],
   });
   const previewIssueDate = frenchDate();
   return { ...plan, contractId, clientId: contract.clientId, issuerId: contract.issuerId,
     vatTreatment: contract.vatTreatment, paymentMethod: contract.paymentMethod, paymentTerms: contract.paymentTerms,
-    previewIssueDate, previewDueDate: addBillingDays(previewIssueDate, contract.paymentTerms), requests };
+    previewIssueDate, previewDueDate: addBillingDays(previewIssueDate, contract.paymentTerms),
+    requests: requests.map((request) => ({ ...paymentRequestSummary(request), installmentKey: request.installmentKey,
+      receiptDate: request.receipts.at(-1)?.receivedOn ?? null })) };
 }
 
 export function installmentKey(contractId: string, start: string, slot: number | "") {
@@ -131,10 +133,12 @@ export async function billingFindings(tx: Prisma.TransactionClient, invoice: Inv
   }
   const schedule = contract && scheduled && start ? await installmentPlan(tx, contract, start, replacingId ?? invoice.id) : null;
   const slot = schedule?.installments.find(({ slot }) => slot === invoice.installmentSlot);
-  const prior = invoice.advanceInvoiceId ? await tx.invoice.findUnique({ where: { id: invoice.advanceInvoiceId }, include: { paymentRequest: true } }) : null;
+  const prior = invoice.advanceInvoiceId ? await tx.invoice.findUnique({ where: { id: invoice.advanceInvoiceId }, include: {
+    paymentRequests: { where: { status: "Paid" }, select: { id: true } },
+  } }) : null;
   const netInstallment = roundMoney(amounts.installment - (prior?.subtotal ?? 0));
   const request = contract && start && slot ? await tx.contractPaymentRequest.findUnique({
-    where: { installmentKey: installmentKey(contract.id, start, slot.slot) },
+    where: { activeInstallmentKey: installmentKey(contract.id, start, slot.slot) }, include: { receipts: requestReceipts },
   }) : null;
   if (Boolean(start) !== Boolean(end) || (start && end < start)) add("service_period", "Enter both dates of the billing period in order.");
   if (service > issueDay || advance > issueDay) add("future_service", "Use the actual service completion or receipt date on or before issuance.");
@@ -157,8 +161,13 @@ export async function billingFindings(tx: Prisma.TransactionClient, invoice: Inv
     if (advance) add("advance_mode", "Use the received advance mode when issuing for an actual receipt.");
   } else if (mode === "AdvancePayment") {
     const snapshot = request?.snapshot as unknown as PaymentRequestSnapshot | undefined;
-    if (!request?.receiptDate || request.invoiceId !== invoice.id || !request.receiptEvidence || !request.receiptReference || request.contractId !== invoice.contractId ||
-        !advance || advance !== dateKey(request.receiptDate) || invoice.total !== snapshot?.invoice?.total ||
+    const lastReceipt = request?.receipts.at(-1);
+    if (request?.status === "PartiallyPaid" && request.invoiceId === invoice.id) {
+      add("advance_partial_receipt", "Record the remaining advance when received, or review the partial receipt and any refund with your accountant before issuance.");
+    } else if (request?.status !== "Paid" || request.invoiceId !== invoice.id || !lastReceipt ||
+        request.receipts.some(({ evidence, reference }) => !evidence || !reference) || request.contractId !== invoice.contractId ||
+        !advance || advance !== dateKey(lastReceipt.receivedOn) || invoice.total !== snapshot?.invoice?.total ||
+        paymentRequestSummary(request).amountReceived !== invoice.total ||
         invoice.subtotal !== snapshot?.invoice?.subtotal || invoice.taxAmount !== snapshot?.invoice?.taxAmount ||
         invoice.currency !== snapshot?.invoice?.currency || invoice.issuerId !== snapshot?.issuerId ||
         invoice.clientId !== snapshot?.clientId || supplementary.length || !slot || invoice.advanceInvoiceId) {
@@ -178,7 +187,7 @@ export async function billingFindings(tx: Prisma.TransactionClient, invoice: Inv
       if (request && request.invoiceId !== invoice.id && request.invoiceId !== prior?.id) {
         const existing = await tx.invoice.findUnique({ where: { id: request.invoiceId }, select: { issuedAt: true } });
         if (!existing?.issuedAt) add("advance_reconciliation", "Use the draft linked to the open contractual payment request.");
-        else if (request.receiptDate) add("advance_reconciliation", "Reconcile the issued advance on the final invoice.");
+        else if (request.receipts.length) add("advance_reconciliation", "Reconcile the issued advance on the final invoice.");
       }
       if (slot.closed && !(prior && netInstallment === 0 && slot.invoices.length === 1 && slot.invoices[0].id === prior.id)) {
         add("duplicate_installment", "This contractual installment has already been billed. Use a supplementary invoice for additional charges.");
@@ -196,8 +205,10 @@ export async function billingFindings(tx: Prisma.TransactionClient, invoice: Inv
     }
     if (!terms && items.some(({ billingCategory }) => !billingCategory)) add("unclassified_charge", "Classify each line billed alongside the installment.");
   }
-  if (request?.receiptDate && request.invoiceId === invoice.id && mode !== "AdvancePayment") {
-    add("advance_reconciliation", "Issue this draft as a received advance to reconcile its recorded receipt.");
+  if (request?.invoiceId === invoice.id && mode !== "AdvancePayment") {
+    add("advance_reconciliation", request.receipts.length
+      ? "Issue this draft as a received advance to reconcile its recorded receipts."
+      : "Cancel the unpaid contractual payment request before issuing this invoice, or record the receipts to issue it as a received advance.");
   }
   if (supplementary.length && terms && !terms.allowAdditionalCharges) {
     add("additional_charge_terms", "The reviewed contract terms require a separate agreement for additional charges.", "Review");
@@ -215,7 +226,7 @@ export async function billingFindings(tx: Prisma.TransactionClient, invoice: Inv
   }
   if (invoice.advanceInvoiceId) {
     const gross = calculateInvoiceTotals(items);
-    if (mode !== "Completed" || !prior?.issuedAt || !prior.paymentRequest?.receiptDate ||
+    if (mode !== "Completed" || !prior?.issuedAt || !prior.paymentRequests.length ||
         prior.status !== "Paid" || prior.billingMode !== "AdvancePayment" || prior.id === invoice.id ||
         prior.contractId !== invoice.contractId || prior.currency !== invoice.currency || prior.issuerId !== invoice.issuerId ||
         prior.installmentSlot !== invoice.installmentSlot || dateKey(prior.billingPeriodStart) !== start ||

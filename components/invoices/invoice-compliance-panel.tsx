@@ -11,7 +11,7 @@ import { updateInvoiceStatusAction } from "@/actions/invoice.actions";
 import { dateKey, frenchDate, resolveVatTreatment, type ComplianceFinding } from "@/lib/invoice-compliance";
 import { formatCurrency, roundMoney } from "@/lib/financial";
 import { addBillingDays, billingAmounts } from "@/lib/contract-billing";
-import { createContractPaymentRequestAction, recordContractAdvanceAction } from "@/actions/contract-billing.actions";
+import { cancelContractPaymentRequestAction, createContractPaymentRequestAction, recordContractAdvanceAction } from "@/actions/contract-billing.actions";
 import { PaymentMethodSelect, PurchaseOrderSelect, purchaseOrderValue } from "./invoice-term-fields";
 
 type Preview = Extract<Awaited<ReturnType<typeof previewCorrectionAction>>, { success: true }>["preview"];
@@ -279,35 +279,64 @@ export function DraftCompliancePanel({ invoice, issuers, findings, installment }
   </section>;
 }
 
-export function PaymentRequestPanel({ request, active }: {
-  request: { id: string; reference: string; receiptDate: Date | null; total: number; currency: string }; active: boolean;
+const requestStatusLabels = { Pending: "Pending", PartiallyPaid: "Partially paid", Paid: "Paid", Cancelled: "Cancelled" };
+
+export function PaymentRequestPanel({ request, receipts, active, canCancel, reconciliation }: {
+  request: { id: string; reference: string; total: number; currency: string; amountReceived: number;
+    status: keyof typeof requestStatusLabels; cancelledAt: Date | null };
+  receipts: { id: string; receivedOn: Date; amount: number; reference: string | null; evidence: string | null }[];
+  active: boolean;
+  canCancel: boolean;
+  reconciliation: string | null;
 }) {
   const router = useRouter();
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   async function record(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!window.confirm("Confirm that the full requested amount was actually received and matches this evidence.")) return;
     const form = new FormData(event.currentTarget);
+    const amount = Number(form.get("amount"));
+    if (!window.confirm(`Confirm that ${formatCurrency(amount, request.currency)} was received and matches this evidence.`)) return;
     setBusy(true);
     try {
       const result = await recordContractAdvanceAction(request.id, {
-        receivedOn: form.get("receivedOn"), amount: request.total, reference: form.get("reference"), evidence: form.get("evidence"),
+        receivedOn: form.get("receivedOn"), amount, reference: form.get("reference"), evidence: form.get("evidence"),
       }, true);
-      setMessage(result.success ? "Advance recorded. Review the draft before issuing." : result.error);
+      setMessage(result.success ? "Receipt recorded." : result.error);
       if (result.success) router.refresh();
     } finally { setBusy(false); }
   }
-  return <section className="bf-card p-5 space-y-3">
+  async function cancel() {
+    if (!window.confirm(`Cancel payment request ${request.reference}? Its reference and history will be kept.`)) return;
+    setBusy(true);
+    try {
+      const result = await cancelContractPaymentRequestAction(request.id, true);
+      if (result.success) router.refresh();
+      else setMessage(result.error);
+    } finally { setBusy(false); }
+  }
+  const remaining = Math.round((request.total - request.amountReceived) * 100) / 100;
+  return <section id={`payment-request-${request.id}`} className="bf-card p-5 space-y-3">
     <h2 className="bf-section-title">Contractual payment request</h2>
     <a className="bf-link" href={`/api/payment-requests/${request.id}`} target="_blank" rel="noreferrer">Download {request.reference}</a>
-    <p>{formatCurrency(request.total, request.currency)}{request.receiptDate && ` · Received ${dateKey(request.receiptDate)}`}</p>
-    {active && !request.receiptDate && <form className="grid gap-3 sm:grid-cols-3" onSubmit={record}>
+    <p>{requestStatusLabels[request.status]} · {formatCurrency(request.total, request.currency)} requested
+      {request.cancelledAt && ` · Cancelled ${dateKey(request.cancelledAt)}`}</p>
+    {receipts.length > 0 && <details>
+      <summary className="cursor-pointer">Receipts · {formatCurrency(request.amountReceived, request.currency)} received</summary>
+      <ul className="space-y-2 pt-2 text-sm">{receipts.map((receipt) => <li key={receipt.id}>
+        <p>{dateKey(receipt.receivedOn)} · {formatCurrency(receipt.amount, request.currency)} · {receipt.reference}</p>
+        <p className="whitespace-pre-wrap">{receipt.evidence}</p>
+      </li>)}</ul>
+    </details>}
+    {reconciliation && <p className="text-sm">{reconciliation} <a className="bf-link" href="#invoice-review">Review draft for issuance</a></p>}
+    {active && (request.status === "Pending" || request.status === "PartiallyPaid") && <form className="grid gap-3 sm:grid-cols-3" onSubmit={record}>
+      <label className="bf-field">Amount received ({request.currency})<input className="bf-input" name="amount" type="number" min="0.01" max={remaining} step="0.01" defaultValue={remaining} required /></label>
       <label className="bf-field">Actual receipt date<input className="bf-input" type="date" name="receivedOn" required /></label>
       <label className="bf-field">Bank or payment reference<input className="bf-input" name="reference" required maxLength={160} /></label>
       <label className="bf-field">Receipt evidence<input className="bf-input" name="evidence" required minLength={10} maxLength={2000} /></label>
       <button className="bf-button-primary justify-self-start" disabled={busy}>Record received advance</button>
     </form>}
+    {canCancel && request.status === "Pending" && <button className="bf-link" type="button" disabled={busy} onClick={cancel}>Cancel payment request</button>}
     <p role="status">{message}</p>
   </section>;
 }

@@ -12,13 +12,15 @@ export function invoiceLedgerStatus(invoice: { total: number; dueDate: Date; sta
   return calculateInvoicePaymentStatus(invoice.total, paid, invoice.dueDate, invoice.status === "Superseded" ? "Sent" : invoice.status);
 }
 
-export async function pendingAdvanceReceipts(tx: Pick<Prisma.TransactionClient, "contractPaymentRequest">, range?: { gte?: Date; lte?: Date }) {
-  const requests = await tx.contractPaymentRequest.findMany({
-    where: { receiptDate: { ...range, not: null }, invoice: { issuedAt: null } },
-    select: { receiptDate: true, snapshot: true, invoice: { select: { client: { select: { companyName: true } } } } },
+export async function pendingAdvanceReceipts(tx: Pick<Prisma.TransactionClient, "contractAdvanceReceipt">, range?: { gte?: Date; lte?: Date }) {
+  const receipts = await tx.contractAdvanceReceipt.findMany({
+    where: { receivedOn: range, paymentRequest: { invoice: { issuedAt: null } } },
+    select: { amount: true, receivedOn: true, paymentRequest: {
+      select: { snapshot: true, invoice: { select: { client: { select: { companyName: true } } } } },
+    } },
   });
-  return requests.map(({ snapshot, receiptDate, invoice }) => {
-    const { total, currency } = (snapshot as unknown as InvoicePdfData).invoice;
-    return { amount: total, paymentDate: receiptDate!, invoice: { currency, client: invoice.client } };
+  return receipts.map(({ amount, receivedOn, paymentRequest }) => {
+    const { currency } = (paymentRequest.snapshot as unknown as InvoicePdfData).invoice;
+    return { amount, paymentDate: receivedOn, invoice: { currency, client: paymentRequest.invoice.client } };
   });
 }

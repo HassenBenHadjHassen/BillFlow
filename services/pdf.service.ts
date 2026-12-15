@@ -112,7 +112,8 @@ export class PdfService {
     const doc = await PDFDocument.create();
     const isQuote = kind === "quote";
     const request = kind === "paymentRequest";
-    const title = request ? "Demande de versement contractuel" : isQuote ? "Devis" : invoice.status === "Draft" ?
+    const cancelledRequest = request && invoice.status === "Cancelled";
+    const title = request ? (cancelledRequest ? "Demande de versement annulée" : "Demande de versement contractuel") : isQuote ? "Devis" : invoice.status === "Draft" ?
       "Brouillon de facture" : invoice.kind === "CreditNote" ? "Avoir" : invoice.billingMode === "AdvancePayment" ? "Facture d’acompte" : "Facture";
     doc.setTitle(title + " " + invoice.invoiceNumber);
     const regular = await doc.embedFont(StandardFonts.Helvetica);
@@ -355,7 +356,7 @@ export class PdfService {
       y -= height;
     }
 
-    const bank = isQuote ? [] : invoiceBankDetails(company);
+    const bank = isQuote || cancelledRequest ? [] : invoiceBankDetails(company);
     if (bank.length) {
       const detailWidth = contentWidth - 18;
       const rows: Array<Array<{ value: string; x: number }>> = [[]];

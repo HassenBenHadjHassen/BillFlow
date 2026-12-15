@@ -23,6 +23,6 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   return invoiceApiMutation(request, "api-record-contract-advance:" + id, async (input, transaction, ownerId) => {
     const { receipt } = z.object({ receipt: ContractAdvanceReceiptFields, confirmed: z.literal(true) }).strict().parse(input);
     const saved = await recordContractAdvance(id, receipt, { id: ownerId, source: "dashboard" }, transaction);
-    return { id, invoiceId: saved.invoiceId, receiptDate: saved.receiptDate };
+    return { id, invoiceId: saved.invoiceId, status: saved.status, receiptDate: saved.receipts.at(-1)?.receivedOn };
   });
 }

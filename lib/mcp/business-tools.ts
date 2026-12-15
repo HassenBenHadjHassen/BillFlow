@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { ContractPaymentRequestStatus } from "@prisma/client";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
@@ -30,7 +31,7 @@ import { ConfigurationError } from "@/services/invoice-configuration.service";
 import { auditConfiguration } from "@/services/configuration-audit.service";
 import { registerConfigurationReads, registerConfigurationWrites } from "./configuration-tools";
 import { getInstallmentPlan, reviewHistoricalInstallment } from "@/services/contract-billing.service";
-import { createContractPaymentRequest, recordContractAdvance } from "@/services/payment-request.service";
+import { cancelContractPaymentRequest, createContractPaymentRequest, paymentRequestSummary, recordContractAdvance, requestReceipts } from "@/services/payment-request.service";
 import type { InvoicePdfData } from "@/services/pdf.service";
 import { billingAmounts } from "@/lib/contract-billing";
 import { dateKey } from "@/lib/invoice-compliance";
@@ -39,6 +40,12 @@ const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: 
 const requestId = z.string().trim().min(8).max(120).describe("A fresh unique ID for this action. Reuse it with the same details if retrying.");
 const confirmation = z.literal(true).describe("Set to true only after the user has explicitly approved this action.");
 const recordId = z.string().regex(/^[A-Za-z0-9_:-]{1,120}$/);
+const deletionStatuses = z.array(z.enum(["Draft", "Cancelled", "Issued", "Sent", "Paid", "PartiallyPaid", "Overdue", "Superseded"])).min(1)
+  .describe("Include every active invoice with any of these statuses. Only drafts and cancelled invoices can move to Trash.");
+const deletionApproval = z.object({ requestId, confirmed: confirmation,
+  previewToken: z.string().regex(/^[a-f0-9]{64}$/).describe("The token from reviewing these exact invoices in preview_invoice_deletion."),
+  cancelUnpaidRequests: z.boolean().default(false).describe("Set true only if the owner approved cancelling the unpaid payment requests shown in the preview."),
+});
 const date = z.string().date().describe("Calendar date in YYYY-MM-DD format (UTC).");
 const currency = z.string().regex(/^[A-Z]{3}$/);
 const invoicePatch = InvoiceFields.partial().extend({ vatNotice: InvoiceFields.shape.vatNotice.nullable() }).strict();
@@ -87,7 +94,8 @@ async function financialSummary(startDate: string, endDate: string) {
     db.payment.findMany({ where: { paymentDate: { lte: end }, invoice: revenueInvoices },
       select: { paymentDate: true, invoiceId: true, amount: true, invoice: { select: { currency: true } } } }),
     db.contractPaymentRequest.findMany({ where: { createdAt: { lte: end } },
-      select: { receiptDate: true, createdAt: true, snapshot: true, invoice: { select: { issuedAt: true } } } }),
+      select: { createdAt: true, snapshot: true, invoice: { select: { issuedAt: true } },
+        receipts: { where: { receivedOn: { gte: start, lte: end } }, select: { amount: true } } } }),
   ]);
   const contractBilling = new Map<string, { currency: string; installmentNet: number; supplementaryNet: number;
     paymentRequestsCreated: number; advancesReceived: number; pendingReconciliation: number }>();
@@ -137,13 +145,13 @@ async function financialSummary(startDate: string, endDate: string) {
     const snapshot = request.snapshot as unknown as InvoicePdfData;
     const row = billingFor(snapshot.invoice.currency);
     if (request.createdAt >= start) row.paymentRequestsCreated++;
-    if (request.receiptDate && request.receiptDate >= start && request.receiptDate <= end) {
-      row.advancesReceived = roundMoney(row.advancesReceived + snapshot.invoice.total);
+    for (const receipt of request.receipts) {
+      row.advancesReceived = roundMoney(row.advancesReceived + receipt.amount);
       if (!request.invoice.issuedAt || request.invoice.issuedAt > end) row.pendingReconciliation =
-        roundMoney(row.pendingReconciliation + snapshot.invoice.total);
+        roundMoney(row.pendingReconciliation + receipt.amount);
       if (!request.invoice.issuedAt) {
         const summary = summaryFor(snapshot.invoice.currency);
-        summary.collected += Math.round(snapshot.invoice.total * 100);
+        summary.collected += Math.round(receipt.amount * 100);
         summary.paymentCount++;
       }
     }
@@ -271,17 +279,62 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     }));
     return result({ invoices, nextOffset: records.length > limit ? offset + limit : null });
   });
+  function paymentRequestResult(request: Parameters<typeof paymentRequestSummary>[0]) {
+    return { ...paymentRequestSummary(request), invoiceUrl: url(base, "invoice", request.invoiceId) + `#payment-request-${request.id}`,
+      pdfUrl: new URL(`/api/payment-requests/${encodeURIComponent(request.id)}`, base).href };
+  }
+  async function paymentRequestByInvoice(invoiceId: string) {
+    const requests = await db.contractPaymentRequest.findMany({ where: { invoiceId: key(invoiceId, "invoice") },
+      include: { receipts: requestReceipts }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
+    return requests.find(({ status }) => status !== "Cancelled") ?? requests[0];
+  }
   server.registerTool("get_payment_request", {
     description: "Read a contractual payment request by its invoice ID, including receipt status and the PDF link.",
     inputSchema: { invoiceId: recordId }, annotations: READ_ONLY, _meta: readMeta,
   }, async ({ invoiceId }) => {
-    const request = await db.contractPaymentRequest.findUnique({ where: { invoiceId: key(invoiceId, "invoice") } });
+    const request = await paymentRequestByInvoice(invoiceId);
     if (!request) return unavailable("Choose a draft or invoice with a contractual payment request.");
-    const { invoice } = request.snapshot as unknown as InvoicePdfData;
-    return result({ id: request.id, invoiceId: request.invoiceId, contractId: request.contractId, reference: request.reference,
-      createdAt: request.createdAt, receivedOn: request.receiptDate, receiptReference: request.receiptReference,
-      total: invoice.total, currency: invoice.currency,
-      pdfUrl: new URL(`/api/payment-requests/${encodeURIComponent(request.id)}`, base).href });
+    return result(paymentRequestResult(request));
+  });
+  server.registerTool("get_contract_payment_request", {
+    description: "Read a contractual payment request, including its status, recorded receipts and PDF. Provide a payment request ID, a DP reference, or an invoice ID.",
+    inputSchema: { paymentRequestId: recordId.optional(), reference: recordId.optional(), invoiceId: recordId.optional() },
+    annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ paymentRequestId, reference, invoiceId }) => {
+    if ([paymentRequestId, reference, invoiceId].filter(Boolean).length !== 1) return unavailable("Provide one payment request ID, reference or invoice ID.");
+    const request = invoiceId ? await paymentRequestByInvoice(invoiceId) : await db.contractPaymentRequest.findUnique({
+      where: reference ? { reference } : { id: key(paymentRequestId!, "paymentRequest") }, include: { receipts: requestReceipts },
+    });
+    if (!request) return unavailable("Choose an existing contractual payment request.");
+    return result({ ...paymentRequestResult(request), receipts: request.receipts });
+  });
+  server.registerTool("list_contract_payment_requests", {
+    description: "Find contractual payment requests, including cancelled requests. Filter by invoice, contract or status.",
+    inputSchema: { invoiceId: recordId.optional(), contractId: recordId.optional(), status: z.nativeEnum(ContractPaymentRequestStatus).optional(),
+      offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(50).default(20) },
+    annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ invoiceId, contractId, status, offset, limit }) => {
+    const requests = await db.contractPaymentRequest.findMany({
+      where: { invoiceId: invoiceId && key(invoiceId, "invoice"), contractId: contractId && key(contractId, "contract"), status },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: offset, take: limit + 1, include: { receipts: requestReceipts },
+    });
+    return result({ requests: requests.slice(0, limit).map(paymentRequestResult), nextOffset: requests.length > limit ? offset + limit : null });
+  });
+  function deletionRecord(invoice: Awaited<ReturnType<typeof InvoiceService.previewInvoiceDeletion>>["invoices"][number]) {
+    return { ...invoice, url: url(base, "invoice", invoice.id),
+      ...(invoice.paymentRequest && { paymentRequestUrl: url(base, "invoice", invoice.id) + `#payment-request-${invoice.paymentRequest.id}` }) };
+  }
+  server.registerTool("preview_invoice_deletion", {
+    description: "Preview moving one invoice by ID or all active invoices matching any listed status to Trash. Show the owner the affected records, unpaid requests that would be cancelled, and blockers before asking for approval.",
+    inputSchema: { invoiceId: recordId.optional(), statuses: deletionStatuses.optional() }, annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ invoiceId, statuses }) => {
+    if (Boolean(invoiceId) === Boolean(statuses)) return unavailable("Choose one invoice ID or a list of statuses for bulk deletion.");
+    try {
+      const preview = await InvoiceService.previewInvoiceDeletion(invoiceId ? { invoiceId: key(invoiceId, "invoice") } : { statuses: statuses! });
+      return result({ ...preview, invoices: preview.invoices.map(deletionRecord) });
+    } catch (error) {
+      return unavailable(error instanceof BillFlowActionError ? error.message : "The deletion preview is unavailable.");
+    }
   });
   server.registerTool("list_recurring_draft_schedules", {
     description: "Inspect periodic draft schedules and whether each is opted into automatic preparation. Reviewed multi-installment terms are available through get_contract_invoice_terms and list_contract_installments.",
@@ -438,6 +491,40 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
       });
     }, { destructive: true });
 
+  writeTool("delete_invoice", "Move the previewed invoice to Trash after explicit owner approval. If approved, cancel its linked unpaid payment request in the same operation.",
+    deletionApproval.extend({ invoiceId: recordId }), async ({ invoiceId, requestId, previewToken, cancelUnpaidRequests }, auth) => {
+      const scope = { invoiceId: key(invoiceId, "invoice") };
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      const approval = { previewToken, cancelUnpaidRequests };
+      return runMutation("delete_invoice", requestId, { scope, approval, actorId: actor.id }, async (transaction) => {
+        const { moved } = await InvoiceService.deleteInvoices(scope, approval, actor, transaction);
+        return { ...deletionRecord(moved[0]), inTrash: true,
+          cancelledPaymentRequestId: moved[0].cancelPaymentRequest ? moved[0].paymentRequest!.id : null };
+      });
+    }, { destructive: true });
+
+  writeTool("bulk_delete_invoices", "Move all eligible invoices from the matching status preview to Trash together. Blocked invoices stay in place. Get explicit owner approval for the preview and any unpaid request cancellations before calling.",
+    deletionApproval.extend({ statuses: deletionStatuses }), async ({ statuses, requestId, previewToken, cancelUnpaidRequests }, auth) => {
+      const scope = { statuses: [...new Set(statuses)].sort() };
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      const approval = { previewToken, cancelUnpaidRequests };
+      return runMutation("bulk_delete_invoices", requestId, { scope, approval, actorId: actor.id }, async (transaction) => {
+        const { moved, blocked } = await InvoiceService.deleteInvoices(scope, approval, actor, transaction);
+        return { moved: moved.map((invoice) => ({ ...deletionRecord(invoice), inTrash: true,
+          cancelledPaymentRequestId: invoice.cancelPaymentRequest ? invoice.paymentRequest!.id : null })), blocked: blocked.map(deletionRecord) };
+      });
+    }, { destructive: true });
+
+  writeTool("restore_invoice", "Restore an invoice from Trash after explicit owner approval. Cancelled payment requests stay cancelled.",
+    z.object({ requestId, invoiceId: recordId, confirmed: confirmation }), async ({ invoiceId, requestId }, auth) => {
+      const id = key(invoiceId, "invoice");
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      return runMutation("restore_invoice", requestId, { id, actorId: actor.id }, async (transaction) => {
+        const invoice = await InvoiceService.setInvoiceTrash(id, false, actor, transaction);
+        return { id, invoiceNumber: invoice.invoiceNumber, status: invoice.status, inTrash: invoice.isArchived, url: url(base, "invoice", id) };
+      });
+    });
+
   const confirmedInvoice = z.object({ requestId, invoiceId: recordId, confirmed: confirmation });
   writeTool("apply_invoice_correction", "Apply the previously previewed correction after explicit owner approval of its method, reason and payment treatment. Issuance is permanent. Email delivery requires separate approval.",
     z.object({ requestId, confirmed: confirmation, invoiceId: recordId, draftId: recordId, fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
@@ -515,8 +602,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
       const id = key(invoiceId, "invoice");
       return runMutation("create_contract_payment_request", requestId, { id, ownerId }, async (transaction) => {
         const request = await createContractPaymentRequest(id, { id: ownerId, source: "mcp" }, transaction);
-        return { id: request.id, invoiceId: id, reference: request.reference,
-          pdfUrl: new URL(`/api/payment-requests/${encodeURIComponent(request.id)}`, base).href };
+        return paymentRequestResult(request);
       });
     });
 
@@ -527,9 +613,17 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
       const id = key(paymentRequestId, "paymentRequest");
       return runMutation("record_contract_advance", requestId, { id, receipt, ownerId }, async (transaction) => {
         const request = await recordContractAdvance(id, receipt, { id: ownerId, source: "mcp" }, transaction);
-        return { id, invoiceId: request.invoiceId, receiptDate: request.receiptDate, url: url(base, "invoice", request.invoiceId) };
+        return { ...paymentRequestResult(request), receiptDate: request.receipts.at(-1)?.receivedOn ?? null, url: url(base, "invoice", request.invoiceId) };
       });
     });
+
+  writeTool("cancel_contract_payment_request", "Cancel an unpaid contractual payment request and release its installment reservation after explicit owner approval. Preserves the request reference, PDF and audit history.",
+    z.object({ paymentRequestId: recordId, requestId, confirmed: confirmation }), async ({ paymentRequestId, requestId }, auth) => {
+      const id = key(paymentRequestId, "paymentRequest");
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      return runMutation("cancel_contract_payment_request", requestId, { id, actorId: actor.id }, async (transaction) =>
+        paymentRequestResult(await cancelContractPaymentRequest(id, actor, transaction)));
+    }, { destructive: true });
 
   writeTool("review_historical_installment", "Record an evidence-backed classification of a historical invoice against its original installment, or confirm that it contains only supplementary charges. Leaves the source invoice and its payments intact.",
     HistoricalInstallmentFields.extend({ requestId, confirmed: confirmation }), async ({ invoiceId, requestId, confirmed: _confirmed, ...values }, auth) => {

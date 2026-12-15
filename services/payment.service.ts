@@ -32,7 +32,7 @@ export class PaymentService {
       if (data.reference && ledger.payments.some(({ reference }) => reference === data.reference)) {
         throw new Error("That payment reference is already recorded.");
       }
-      if (data.reference && await tx.contractPaymentRequest.findUnique({ where: { receiptReference: data.reference } })) {
+      if (data.reference && await tx.contractAdvanceReceipt.findUnique({ where: { reference: data.reference } })) {
         throw new Error("That payment reference already belongs to a verified contractual advance.");
       }
 

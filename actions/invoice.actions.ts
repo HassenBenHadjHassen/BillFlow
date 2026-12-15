@@ -137,15 +137,57 @@ export async function regeneratePdfAction(invoiceId: string) {
   }
 }
 
-export async function setInvoiceTrashAction(id: string, inTrash: boolean) {
+export async function previewInvoiceDeletionAction(id: string) {
+  await requireAuth();
+  try {
+    const preview = await InvoiceService.previewInvoiceDeletion({ invoiceId: id });
+    return { success: true as const, invoice: preview.invoices[0], previewToken: preview.previewToken };
+  } catch (error) {
+    return { success: false as const, error: (error as Error).message };
+  }
+}
+
+export async function previewBulkInvoiceDeletionAction(statuses: string[]) {
+  await requireAuth();
+  try {
+    return { success: true as const, ...await InvoiceService.previewInvoiceDeletion({ statuses }) };
+  } catch (error) {
+    return { success: false as const, error: (error as Error).message };
+  }
+}
+
+export async function bulkDeleteInvoicesAction(statuses: string[], previewToken: string, cancelUnpaidRequests: boolean, confirmed: boolean) {
+  const user = await requireAuth();
+  if (confirmed !== true) return { success: false as const, error: "Confirm the invoices in the deletion preview." };
+  try {
+    const { moved } = await InvoiceService.deleteInvoices({ statuses }, { previewToken, cancelUnpaidRequests: cancelUnpaidRequests === true },
+      { id: user.id, source: "dashboard" });
+    revalidatePath("/invoices", "layout");
+    revalidatePath("/clients", "layout");
+    revalidatePath("/contracts", "layout");
+    revalidatePath("/dashboard");
+    revalidatePath("/recurring");
+    return { success: true as const, count: moved.length };
+  } catch (error) {
+    return { success: false as const, error: (error as Error).message };
+  }
+}
+
+export async function setInvoiceTrashAction(id: string, inTrash: boolean,
+  approval?: { previewToken: string; cancelUnpaidRequests: boolean }) {
   const user = await requireAuth();
   if (typeof inTrash !== "boolean") return { success: false, error: "Choose whether to delete or restore this invoice." };
   try {
-    const invoice = await InvoiceService.setInvoiceTrash(id, inTrash, { id: user.id, source: "dashboard" });
+    const actor = { id: user.id, source: "dashboard" as const };
+    const invoice = inTrash && approval
+      ? await InvoiceService.deleteInvoices({ invoiceId: id }, {
+        previewToken: approval.previewToken, cancelUnpaidRequests: approval.cancelUnpaidRequests === true,
+      }, actor).then(({ moved }) => moved[0])
+      : await InvoiceService.setInvoiceTrash(id, inTrash, actor);
     revalidatePath(`/invoices/${id}`);
     revalidatePath("/invoices");
-    revalidatePath(`/clients/${invoice.clientId}`);
-    if (invoice.contractId) revalidatePath(`/contracts/${invoice.contractId}`);
+    if (invoice) revalidatePath(`/clients/${invoice.clientId}`);
+    if (invoice?.contractId) revalidatePath(`/contracts/${invoice.contractId}`);
     revalidatePath("/dashboard");
     revalidatePath("/recurring");
     return { success: true };

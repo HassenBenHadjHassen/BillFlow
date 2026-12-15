@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import db from "@/lib/db";
@@ -7,10 +8,16 @@ import { pendingAdvanceReceipts } from "@/lib/invoice-accounting";
 import { getInstallmentPlan, reviewHistoricalInstallment } from "@/services/contract-billing.service";
 import { InvoiceIssuanceService } from "@/services/invoice-issuance.service";
 import { InvoiceService } from "@/services/invoice.service";
-import { createContractPaymentRequest, paymentRequestPdf, recordContractAdvance } from "@/services/payment-request.service";
+import { cancelContractPaymentRequest, createContractPaymentRequest, paymentRequestPdf, recordContractAdvance } from "@/services/payment-request.service";
+import { cancelContractPaymentRequestAction } from "@/actions/contract-billing.actions";
+import { previewInvoiceDeletionAction, setInvoiceTrashAction } from "@/actions/invoice.actions";
+import { invoiceTransaction } from "@/services/invoice-record";
 import { readFullInvoicePdf } from "@/lib/mcp/document-text";
 import { InvoiceSchema } from "@/schemas";
 import { validSiren, validSiret } from "@/lib/invoice-compliance";
+
+vi.mock("@/lib/auth", () => ({ requireAuth: async () => ({ id: "owner-fixture" }) }));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
 const actor = { id: "owner-fixture", source: "dashboard" as const };
 const approved = "Written client approval and supporting agreement on file.";
@@ -108,6 +115,53 @@ describe("contract installment billing", () => {
     await expect(InvoiceService.setInvoiceTrash(original.id, false, actor)).resolves.toMatchObject({ isArchived: false });
   });
 
+  it("cancels the unpaid December request and trashes its draft atomically through the dashboard", async () => {
+    vi.setSystemTime(new Date("2026-12-15T10:00:00Z"));
+    const { contract } = await fixture("Completed");
+    const installment = { contractId: contract.id, periodDay: "2026-12-15", slot: 2 };
+    const draft = await InvoiceService.prepareInstallment(installment);
+    const request = await createContractPaymentRequest(draft.id, actor);
+    const preview = await previewInvoiceDeletionAction(draft.id);
+    expect(preview).toMatchObject({ success: true, invoice: { cancelPaymentRequest: true, blocker: null,
+      paymentRequest: { reference: request.reference, total: 500, amountReceived: 0, status: "Pending" } } });
+    if (!preview.success) throw new Error(preview.error);
+    const approval = { previewToken: preview.previewToken, cancelUnpaidRequests: true };
+    const scope = { invoiceId: draft.id };
+    await expect(invoiceTransaction(async (transaction) => {
+      await InvoiceService.deleteInvoices(scope, approval, actor, transaction);
+      throw new Error("Force rollback");
+    })).rejects.toThrow("Force rollback");
+    expect(await db.invoice.findUnique({ where: { id: draft.id } })).toMatchObject({ isArchived: false });
+    expect(await db.contractPaymentRequest.findUnique({ where: { id: request.id } })).toMatchObject({
+      status: "Pending", activeInstallmentKey: request.installmentKey,
+    });
+    expect(await db.configurationAudit.count({ where: { entityId: request.id, operation: "cancel_contract_payment_request" } })).toBe(0);
+
+    expect(await setInvoiceTrashAction(draft.id, true, approval)).toEqual({ success: true });
+    expect(await db.contractPaymentRequest.findUnique({ where: { id: request.id } })).toMatchObject({
+      status: "Cancelled", reference: request.reference, snapshot: request.snapshot, installmentKey: request.installmentKey,
+      activeInstallmentKey: null, invoiceId: draft.id,
+    });
+    expect(await db.configurationAudit.count({ where: { entityId: request.id } })).toBe(2);
+    expect((await readFullInvoicePdf(Buffer.from((await paymentRequestPdf(request.id)).pdf))).text).toMatch(/Demande de versement annulée/i);
+    await expect(recordContractAdvance(request.id, { receivedOn: "2026-12-15", amount: 500, reference: request.reference, evidence: approved }, actor))
+      .rejects.toThrow("is cancelled");
+    const replacement = await InvoiceService.prepareInstallment(installment);
+    expect(replacement.id).not.toBe(draft.id);
+    const replacementRequest = await createContractPaymentRequest(replacement.id, actor);
+    expect(replacementRequest).toMatchObject({ status: "Pending", activeInstallmentKey: request.installmentKey });
+    expect(replacementRequest.reference).not.toBe(request.reference);
+    expect(await setInvoiceTrashAction(draft.id, false)).toMatchObject({ success: false, error: expect.stringContaining("active draft") });
+
+    expect(await cancelContractPaymentRequestAction(replacementRequest.id, false)).toMatchObject({ success: false });
+    expect(await cancelContractPaymentRequestAction(replacementRequest.id, true)).toEqual({ success: true });
+    expect(await db.invoice.findUnique({ where: { id: replacement.id } })).toMatchObject({ isArchived: false });
+    expect(await setInvoiceTrashAction(replacement.id, true)).toEqual({ success: true });
+    expect(await setInvoiceTrashAction(draft.id, false)).toEqual({ success: true });
+    expect(await db.contractPaymentRequest.findUnique({ where: { id: request.id } })).toMatchObject({ status: "Cancelled", activeInstallmentKey: null });
+    expect((await createContractPaymentRequest(draft.id, actor)).id).not.toBe(request.id);
+  });
+
   it("issues €600 and €500 against the two €500 defaults with no fabricated receipts", async () => {
     const { contract, issuer } = await fixture();
     const first = await InvoiceService.prepareInstallment({ contractId: contract.id, periodDay: "2026-12-01", slot: 1,
@@ -200,12 +254,27 @@ describe("contract installment billing", () => {
     expect(await db.payment.count({ where: { invoiceId: priority.id } })).toBe(0);
     expect(await db.invoice.findUnique({ where: { id: priority.id } })).toMatchObject({ status: "Draft", issuedAt: null, sentAt: null });
 
-    await recordContractAdvance(request.id, { receivedOn: "2026-12-15", amount: 500, reference: request.reference, evidence: approved }, actor);
-    expect(await pendingAdvanceReceipts(db)).toEqual(expect.arrayContaining([expect.objectContaining({ amount: 500, invoice: { currency: "EUR", client: { companyName: client.companyName } } })]));
+    const first = { receivedOn: "2026-12-14", amount: 200, reference: `${request.reference}-1`, evidence: approved };
+    expect((await recordContractAdvance(request.id, first, actor)).status).toBe("PartiallyPaid");
+    expect((await recordContractAdvance(request.id, first, actor)).receipts).toHaveLength(1);
+    expect((await InvoiceService.previewInvoiceDeletion({ invoiceId: priority.id })).invoices[0]).toMatchObject({
+      blocker: expect.stringContaining("200.00 EUR of 500.00 EUR"), cancelPaymentRequest: false,
+    });
+    await expect(cancelContractPaymentRequest(request.id, actor)).rejects.toThrow("200.00 EUR of 500.00 EUR");
+    await expect(InvoiceIssuanceService.issue(priority.id)).rejects.toMatchObject({ findings: expect.arrayContaining([
+      expect.objectContaining({ code: "advance_partial_receipt" }),
+    ]) });
+    expect((await recordContractAdvance(request.id, { ...first, receivedOn: "2026-12-15", amount: 300, reference: request.reference }, actor)).status).toBe("Paid");
+    await expect(InvoiceService.setInvoiceTrash(priority.id, true, actor)).rejects.toThrow("has received 500.00 EUR");
+    await expect(cancelContractPaymentRequest(request.id, actor)).rejects.toThrow("has received 500.00 EUR");
+    const pending = (await pendingAdvanceReceipts(db)).filter(({ invoice }) => invoice.client.companyName === client.companyName);
+    expect(pending.map(({ amount }) => amount).sort()).toEqual([200, 300]);
     await InvoiceService.updateDraft(priority.id, { serviceApprovalEvidence: approved });
     const advance = await InvoiceIssuanceService.issue(priority.id);
     expect(advance).toMatchObject({ billingMode: "AdvancePayment", status: "Paid", total: 500, sentAt: null });
-    expect(await db.payment.count({ where: { invoiceId: priority.id } })).toBe(1);
+    expect(await db.payment.findMany({ where: { invoiceId: priority.id }, orderBy: { paymentDate: "asc" }, select: { amount: true, reference: true } })).toEqual([
+      { amount: 200, reference: first.reference }, { amount: 300, reference: request.reference },
+    ]);
     expect(await InvoiceIssuanceService.issue(priority.id)).toMatchObject({ invoiceNumber: advance.invoiceNumber });
     expect(await pendingAdvanceReceipts(db)).not.toEqual(expect.arrayContaining([expect.objectContaining({ invoice: { currency: "EUR", client: { companyName: client.companyName } } })]));
     vi.setSystemTime(new Date("2026-12-31T12:00:00Z"));
@@ -217,6 +286,30 @@ describe("contract installment billing", () => {
     await InvoiceService.updateDraft(final.id, { advanceInvoiceId: advance.id });
     expect(await InvoiceIssuanceService.issue(final.id)).toMatchObject({ total: 0, subtotal: 0, taxAmount: 0 });
     expect(await getInstallmentPlan(contract.id, "2026-12-15")).toMatchObject({ installmentInvoiced: 1000, supplementaryInvoiced: 100, remaining: 0 });
-    expect(await db.payment.count({ where: { invoice: { contractId: contract.id } } })).toBe(1);
+    expect(await db.payment.count({ where: { invoice: { contractId: contract.id } } })).toBe(2);
   });
+});
+
+it("migrates historical unpaid and paid requests without changing their references or receipt evidence", () => {
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    const original = readFileSync("prisma/recurring-contract-billing-upgrade.sql", "utf8");
+    sqlite.exec(`CREATE TABLE "Invoice" ("id" TEXT PRIMARY KEY); CREATE TABLE "Contract" ("id" TEXT PRIMARY KEY);
+      INSERT INTO "Invoice" VALUES ('unpaid-invoice'), ('paid-invoice'); INSERT INTO "Contract" VALUES ('contract');`);
+    sqlite.exec(original.slice(original.indexOf('CREATE TABLE "ContractPaymentRequest"'), original.indexOf('CREATE TABLE "HistoricalInstallmentReview"')));
+    const oldRequest = sqlite.prepare(`INSERT INTO "ContractPaymentRequest"
+      ("id", "invoiceId", "contractId", "installmentKey", "reference", "snapshot", "receiptDate", "receiptReference", "receiptEvidence")
+      VALUES (?, ?, 'contract', ?, ?, jsonb('{"invoice":{"total":500}}'), ?, ?, ?)`);
+    oldRequest.run("unpaid", "unpaid-invoice", "slot-2", "DP-UNPAID", null, null, null);
+    oldRequest.run("paid", "paid-invoice", "slot-1", "DP-PAID", "2026-12-01", "bank-receipt", approved);
+    sqlite.exec(readFileSync("prisma/contract-payment-request-lifecycle-upgrade.sql", "utf8"));
+    expect(sqlite.prepare('SELECT "id", "reference", "status", "activeInstallmentKey" FROM "ContractPaymentRequest" ORDER BY "id"').all()).toMatchObject([
+      { id: "paid", reference: "DP-PAID", status: "Paid", activeInstallmentKey: "slot-1" },
+      { id: "unpaid", reference: "DP-UNPAID", status: "Pending", activeInstallmentKey: "slot-2" },
+    ]);
+    expect(sqlite.prepare('SELECT "paymentRequestId", "amount", "receivedOn", "reference", "evidence" FROM "ContractAdvanceReceipt"').all()).toMatchObject([
+      { paymentRequestId: "paid", amount: 500, receivedOn: "2026-12-01", reference: "bank-receipt", evidence: approved },
+    ]);
+    expect(sqlite.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally { sqlite.close(); }
 });

@@ -6,7 +6,7 @@ import { requireAuth } from "@/lib/auth";
 import { ContractAdvanceReceiptFields, HistoricalInstallmentFields, PrepareInstallmentFields } from "@/schemas";
 import { InvoiceService } from "@/services/invoice.service";
 import { getInstallmentPlan, reviewHistoricalInstallment } from "@/services/contract-billing.service";
-import { createContractPaymentRequest, recordContractAdvance } from "@/services/payment-request.service";
+import { cancelContractPaymentRequest, createContractPaymentRequest, recordContractAdvance } from "@/services/payment-request.service";
 import db from "@/lib/db";
 
 function failure(error: unknown) {
@@ -47,6 +47,18 @@ export async function recordContractAdvanceAction(id: string, values: unknown, c
     const receipt = ContractAdvanceReceiptFields.parse(values);
     const request = await recordContractAdvance(id, receipt, { id: user.id, source: "dashboard" });
     revalidatePath(`/invoices/${request.invoiceId}`);
+    return { success: true as const, status: request.status };
+  } catch (error) { return failure(error); }
+}
+
+export async function cancelContractPaymentRequestAction(id: string, confirmed: boolean) {
+  const user = await requireAuth();
+  try {
+    z.literal(true).parse(confirmed);
+    const request = await cancelContractPaymentRequest(id, { id: user.id, source: "dashboard" });
+    revalidatePath(`/invoices/${request.invoiceId}`);
+    revalidatePath(`/contracts/${request.contractId}`);
+    revalidatePath("/recurring");
     return { success: true as const };
   } catch (error) { return failure(error); }
 }

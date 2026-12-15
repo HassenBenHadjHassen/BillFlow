@@ -4,6 +4,7 @@ import db from "@/lib/db";
 import { billingAmounts } from "@/lib/contract-billing";
 import { dateKey, frenchDate, INVOICE_PAYMENT_LABELS, InvoiceComplianceError } from "@/lib/invoice-compliance";
 import { roundMoney } from "@/lib/financial";
+import { BillFlowActionError } from "@/lib/mcp/mutations";
 import { installmentKey, installmentPlan } from "./contract-billing.service";
 import { auditConfiguration, type ConfigurationActor } from "./configuration-audit.service";
 import { invoiceInclude, invoiceTransaction, isDraft, prepareInvoiceDocument, type InvoiceTransaction } from "./invoice-record";
@@ -13,15 +14,41 @@ import { PdfService, type InvoicePdfData } from "./pdf.service";
 type Receipt = { receivedOn: string; amount: number; reference: string; evidence: string };
 export type PaymentRequestSnapshot = InvoicePdfData & { issuerId: string; clientId: string };
 
+export const requestReceipts = { orderBy: [{ receivedOn: "asc" }, { id: "asc" }] } satisfies Prisma.ContractPaymentRequest$receiptsArgs;
+
+type RequestWithReceipts = Prisma.ContractPaymentRequestGetPayload<{ include: { receipts: true } }>;
+
+export function paymentRequestSummary(request: RequestWithReceipts) {
+  const { invoice } = request.snapshot as unknown as PaymentRequestSnapshot;
+  const { id, invoiceId, contractId, status, reference, createdAt, cancelledAt, receipts } = request;
+  const latest = receipts.at(-1);
+  const amountReceived = roundMoney(receipts.reduce((total, receipt) => total + receipt.amount, 0));
+  return { id, invoiceId, contractId, status, reference, createdAt, cancelledAt,
+    total: invoice.total, currency: invoice.currency, amountReceived,
+    receivedOn: latest?.receivedOn ?? null, receiptReference: latest?.reference ?? null };
+}
+
+export function advanceReconciliation(request: ReturnType<typeof paymentRequestSummary>) {
+  const received = `${request.amountReceived.toFixed(2)} ${request.currency}`;
+  if (request.status === "PartiallyPaid") {
+    return `Payment request ${request.reference} has received ${received} of ${request.total.toFixed(2)} ${request.currency}. ` +
+      "Review the receipts against the bank statement. Record the remaining amount if received, then review and issue the advance invoice. " +
+      "If the advance is being refunded, ask your accountant to reconcile the refund against the original receipts.";
+  }
+  return `Payment request ${request.reference} has received ${received}. ` +
+    "Review the recorded receipts and issue this draft as a received advance to reconcile them. " +
+    "If the advance is being refunded, ask your accountant to reconcile the refund against the original receipts.";
+}
+
 export async function createContractPaymentRequest(invoiceId: string, actor: ConfigurationActor, transaction?: InvoiceTransaction) {
   const create = async ({ tx }: InvoiceTransaction) => {
     const invoice = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, include: invoiceInclude });
-    const existing = await tx.contractPaymentRequest.findUnique({ where: { invoiceId } });
-    if (existing) return existing;
     const { contract } = invoice;
     if (!isDraft(invoice) || invoice.isArchived || !contract || !invoice.installmentSlot || invoice.advanceInvoiceId) {
       throw new Error("Choose an active draft with a contractual installment before requesting an advance.");
     }
+    const existing = await tx.contractPaymentRequest.findFirst({ where: { invoiceId, status: { not: "Cancelled" } }, include: { receipts: requestReceipts } });
+    if (existing) return existing;
     const plan = await installmentPlan(tx, contract, dateKey(invoice.billingPeriodStart));
     const slot = plan?.installments.find(({ slot }) => slot === invoice.installmentSlot);
     if (!plan?.terms.allowPaymentRequests || plan.outsideContract || !slot || slot.closed ||
@@ -30,7 +57,7 @@ export async function createContractPaymentRequest(invoiceId: string, actor: Con
       throw new Error("Choose an open installment covered by reviewed contractual payment request terms.");
     }
     const key = installmentKey(contract.id, plan.start, slot.slot);
-    const prior = await tx.contractPaymentRequest.findUnique({ where: { installmentKey: key } });
+    const prior = await tx.contractPaymentRequest.findUnique({ where: { activeInstallmentKey: key } });
     if (prior) throw new Error("Choose the existing contractual payment request for this installment.");
     const today = frenchDate();
     const document = await prepareInvoiceDocument(tx, invoice, today);
@@ -66,8 +93,8 @@ export async function createContractPaymentRequest(invoiceId: string, actor: Con
         `Délai de règlement prévu pour la facture : ${contract.paymentTerms} jours à compter de son émission.`,
       ] },
     };
-    const saved = await tx.contractPaymentRequest.create({ data: {
-      invoiceId, contractId: contract.id, installmentKey: key, reference,
+    const saved = await tx.contractPaymentRequest.create({ include: { receipts: requestReceipts }, data: {
+      invoiceId, contractId: contract.id, installmentKey: key, activeInstallmentKey: key, reference,
       snapshot: JSON.parse(JSON.stringify(snapshot)) as Prisma.InputJsonValue,
     } });
     await auditConfiguration(tx, actor, "create_contract_payment_request", saved.id, {}, {
@@ -81,28 +108,57 @@ export async function createContractPaymentRequest(invoiceId: string, actor: Con
 export async function recordContractAdvance(requestId: string, receipt: Receipt, actor: ConfigurationActor, transaction?: InvoiceTransaction) {
   const record = async (context: InvoiceTransaction) => {
     const { tx } = context;
-    const request = await tx.contractPaymentRequest.findUniqueOrThrow({ where: { id: requestId }, include: { invoice: true } });
-    const snapshot = request.snapshot as unknown as PaymentRequestSnapshot;
-    if (request.receiptDate) {
-      if (dateKey(request.receiptDate) === dateKey(receipt.receivedOn) && request.receiptReference === receipt.reference &&
-          request.receiptEvidence === receipt.evidence && snapshot.invoice.total === receipt.amount) return request;
-      throw new Error("Choose a payment request without a recorded receipt.");
-    }
-    const day = dateKey(receipt.receivedOn);
-    if (!isDraft(request.invoice) || request.invoice.isArchived || !day || day > frenchDate() ||
-        snapshot.invoice.total !== receipt.amount || !receipt.reference.trim() || receipt.evidence.trim().length < 10 ||
-        await tx.payment.findFirst({ where: { reference: receipt.reference } }) ||
-        await tx.contractPaymentRequest.findFirst({ where: { receiptReference: receipt.reference } })) {
-      throw new Error("Choose a verified, unreconciled receipt for the exact requested amount and actual payment date.");
-    }
-    const saved = await tx.contractPaymentRequest.update({ where: { id: requestId }, data: {
-      receiptDate: new Date(day), receiptReference: receipt.reference, receiptEvidence: receipt.evidence,
+    const request = await tx.contractPaymentRequest.findUniqueOrThrow({ where: { id: requestId }, include: {
+      invoice: { include: { _count: { select: { payments: true } } } }, receipts: requestReceipts,
     } });
-    await InvoiceService.updateDraft(request.invoiceId, { billingMode: "AdvancePayment", advancePaymentDate: day }, context);
-    await auditConfiguration(tx, actor, "record_contract_advance", requestId, {}, { ...receipt, invoiceId: request.invoiceId });
+    if (request.status === "Cancelled") throw new BillFlowActionError(`Payment request ${request.reference} is cancelled.`);
+    const day = dateKey(receipt.receivedOn);
+    const previous = await tx.contractAdvanceReceipt.findUnique({ where: { reference: receipt.reference } });
+    if (previous?.paymentRequestId === requestId && dateKey(previous.receivedOn) === day &&
+        previous.evidence === receipt.evidence && previous.amount === receipt.amount) return request;
+    const { total, amountReceived } = paymentRequestSummary(request);
+    const newTotal = roundMoney(amountReceived + receipt.amount);
+    if (!isDraft(request.invoice) || request.invoice.isArchived || !day || day > frenchDate() ||
+        request.status === "Paid" || receipt.amount <= 0 || roundMoney(receipt.amount) !== receipt.amount || newTotal > total ||
+        !receipt.reference.trim() || receipt.evidence.trim().length < 10 || previous ||
+        await tx.payment.findFirst({ where: { reference: receipt.reference } })) {
+      throw new BillFlowActionError("Choose a verified receipt with a unique reference, an actual payment date and an amount within the request balance.");
+    }
+    const saved = await tx.contractPaymentRequest.update({ where: { id: requestId }, include: { receipts: requestReceipts }, data: {
+      status: newTotal === total ? "Paid" : "PartiallyPaid",
+      receipts: { create: { amount: receipt.amount, receivedOn: new Date(day), reference: receipt.reference, evidence: receipt.evidence } },
+    } });
+    await InvoiceService.updateDraft(request.invoiceId, { billingMode: "AdvancePayment", advancePaymentDate: dateKey(saved.receipts.at(-1)!.receivedOn) }, context);
+    await auditConfiguration(tx, actor, "record_contract_advance", requestId, { status: request.status },
+      { ...receipt, invoiceId: request.invoiceId, status: saved.status });
     return saved;
   };
   return transaction ? record(transaction) : invoiceTransaction(record);
+}
+
+export async function cancelContractPaymentRequest(requestId: string, actor: ConfigurationActor, transaction?: InvoiceTransaction) {
+  const cancel = async ({ tx }: InvoiceTransaction) => {
+    const request = await tx.contractPaymentRequest.findUnique({ where: { id: requestId }, include: {
+      receipts: requestReceipts, invoice: { select: { issuedAt: true, _count: { select: { payments: true } } } },
+    } });
+    if (!request) throw new BillFlowActionError("Choose an existing contractual payment request.");
+    if (request.status === "Cancelled") return request;
+    if (request.status !== "Pending" || request.receipts.length) {
+      throw new BillFlowActionError(request.invoice.issuedAt
+        ? `Payment request ${request.reference} has recorded receipts. Review the invoice payment ledger and use Invoice corrections for any approved accounting adjustment.`
+        : advanceReconciliation(paymentRequestSummary(request)));
+    }
+    if (request.invoice._count.payments) {
+      throw new BillFlowActionError(`The invoice linked to ${request.reference} has recorded payments. Review its payment ledger and invoice corrections before cancelling the request.`);
+    }
+    const saved = await tx.contractPaymentRequest.update({ where: { id: requestId }, include: { receipts: requestReceipts },
+      data: { status: "Cancelled", cancelledAt: new Date(), activeInstallmentKey: null } });
+    await auditConfiguration(tx, actor, "cancel_contract_payment_request", saved.id,
+      { status: request.status, activeInstallmentKey: request.activeInstallmentKey },
+      { status: saved.status, invoiceId: saved.invoiceId, reference: saved.reference, cancelledAt: saved.cancelledAt, activeInstallmentKey: null });
+    return saved;
+  };
+  return transaction ? cancel(transaction) : invoiceTransaction(cancel);
 }
 
 export async function paymentRequestPdf(id: string) {
@@ -112,9 +168,12 @@ export async function paymentRequestPdf(id: string) {
   return {
     reference: request.reference,
     pdf: await PdfService.generateInvoicePdf({ ...snapshot, invoice: { ...invoice,
+      status: request.status === "Cancelled" ? "Cancelled" : invoice.status,
       issueDate: new Date(invoice.issueDate), dueDate: new Date(invoice.dueDate),
       billingPeriodStart: invoice.billingPeriodStart ? new Date(invoice.billingPeriodStart) : null,
       billingPeriodEnd: invoice.billingPeriodEnd ? new Date(invoice.billingPeriodEnd) : null,
-    } }, "paymentRequest"),
+    }, ...(request.status === "Cancelled" && { legal: { vatLegend: null, conditions: [
+      "Demande annulée. Aucun paiement ne doit être effectué au titre de cette demande.",
+    ] } }) }, "paymentRequest"),
   };
 }

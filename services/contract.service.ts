@@ -333,7 +333,7 @@ export class ContractService {
       if (redefinesSchedule && await tx.invoice.findFirst({ where: {
         contractId: id, status: { notIn: ["Cancelled", "Superseded"] }, OR: [
           { status: { not: "Draft" }, installmentSlot: { not: null } },
-          { installmentReview: { isNot: null } }, { paymentRequest: { isNot: null } },
+          { installmentReview: { isNot: null } }, { paymentRequests: { some: {} } },
         ],
       }, select: { id: true } })) {
         throw new Error("Choose a new contract version for permanent schedule changes once installments or payment requests have been recorded.");

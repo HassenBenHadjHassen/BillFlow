@@ -5,13 +5,47 @@ import { formatInvoiceNumber, INVOICE_TAX_RATE } from "@/lib/invoice";
 import { dateKey, frenchDate, resolveVatTreatment } from "@/lib/invoice-compliance";
 import { addBillingDays, readRecurringTerms } from "@/lib/contract-billing";
 import { effectiveBilling } from "@/lib/billing-preferences";
-import { installmentPlan } from "./contract-billing.service";
-import { BillFlowActionError, operationId } from "@/lib/mcp/mutations";
+import { installmentKey, installmentPlan } from "./contract-billing.service";
+import { BillFlowActionError, operationId, requestHash } from "@/lib/mcp/mutations";
 import { InvoiceIssuanceService } from "./invoice-issuance.service";
 import { invoiceInclude, invoiceTransaction, isDraft, itemOrder, persistInvoicePdf, prepareInvoiceDocument, resolveInvoiceContext, type InvoiceTransaction } from "./invoice-record";
 import { StorageService } from "./storage.service";
 import type { Prisma } from "@prisma/client";
 import { auditConfiguration, type ConfigurationActor } from "./configuration-audit.service";
+import { advanceReconciliation, cancelContractPaymentRequest, paymentRequestSummary, requestReceipts } from "./payment-request.service";
+
+const trashSelect = {
+  id: true, invoiceNumber: true, status: true, isArchived: true, clientId: true, contractId: true, issuedAt: true,
+  installmentSlot: true, billingPeriodStart: true, updatedAt: true, total: true, currency: true,
+  client: { select: { companyName: true } },
+  paymentRequests: { where: { status: { not: "Cancelled" } }, include: { receipts: { orderBy: [{ receivedOn: "asc" }, { id: "asc" }] } } },
+  _count: { select: { payments: true } },
+} satisfies Prisma.InvoiceSelect;
+
+type TrashInvoice = Prisma.InvoiceGetPayload<{ select: typeof trashSelect }>;
+type DeletionScope = { invoiceId: string } | { statuses: string[] };
+
+function describeDeletion(invoice: TrashInvoice) {
+  const { id, invoiceNumber, status, isArchived, updatedAt, currency, total } = invoice;
+  const linked = invoice.paymentRequests[0];
+  const paymentRequest = linked ? paymentRequestSummary(linked) : null;
+  let blocker: string | null = null;
+  if (isArchived) blocker = "This invoice is already in Trash.";
+  else if (linked && paymentRequest && (linked.status !== "Pending" || linked.receipts.length)) {
+    blocker = invoice.issuedAt
+      ? `Payment request ${linked.reference} has recorded receipts. Review the invoice payment ledger and use Invoice corrections for any approved accounting adjustment.`
+      : advanceReconciliation(paymentRequest);
+  } else if (status === "Draft" && invoice._count.payments) {
+    blocker = "This draft has recorded invoice payments. Reconcile the entries against the bank statement and review any corrections with your accountant.";
+  } else if (status !== "Cancelled" && !isDraft(invoice)) {
+    blocker = "Only unissued drafts and cancelled invoices can move to Trash. Review the invoice and use Invoice corrections if it was issued in error.";
+  } else if (linked && invoice._count.payments) {
+    blocker = `The invoice has recorded payments. Review its payment ledger before closing payment request ${linked.reference}.`;
+  }
+  return { id, invoiceNumber, status, updatedAt, currency, total, clientName: invoice.client.companyName,
+    clientId: invoice.clientId, contractId: invoice.contractId,
+    paymentRequest, blocker, cancelPaymentRequest: Boolean(linked && !blocker) };
+}
 
 function prepareItems(input: InvoiceInput["items"], treatment?: string | null, defaultRate?: number | null) {
   const items = input.map((item, position) => ({
@@ -358,7 +392,7 @@ export class InvoiceService {
       const invoice = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, include: invoiceInclude });
       if (!isDraft(invoice) || invoice.isArchived) throw new Error("Only an active draft can be linked to a different contract.");
       if (contractId !== invoice.contractId && (invoice.installmentSlot || invoice.advanceInvoiceId ||
-          await tx.contractPaymentRequest.findUnique({ where: { invoiceId }, select: { id: true } }))) {
+          await tx.contractPaymentRequest.findFirst({ where: { invoiceId, status: { not: "Cancelled" } }, select: { id: true } }))) {
         throw new Error("Choose an unallocated draft before changing the linked contract.");
       }
       if (contractId) {
@@ -520,6 +554,11 @@ export class InvoiceService {
         if (input.additionalItems?.length || input.changes) throw new Error("Choose the existing installment draft and apply the changes with update_invoice.");
         return existing;
       }
+      const request = await tx.contractPaymentRequest.findUnique({
+        where: { activeInstallmentKey: installmentKey(contract.id, plan.start, slot.slot) },
+        select: { reference: true, invoice: { select: { issuedAt: true } } },
+      });
+      if (request && !request.invoice.issuedAt) throw new BillFlowActionError(`Review the draft linked to payment request ${request.reference} for this installment.`);
       const historicalDraft = await tx.invoice.findFirst({ where: {
         ...where, installmentSlot: null, OR: [{ items: { none: {} } }, { items: { some: { billingCategory: null } } }],
       }, select: { invoiceNumber: true } });
@@ -575,13 +614,14 @@ export class InvoiceService {
       const { client, contract, issuer } = parties;
       const defaults = effectiveBilling(parties);
       const legal = legalFields(data);
-      const request = await tx.contractPaymentRequest.findUnique({ where: { invoiceId: id } });
+      const request = await tx.contractPaymentRequest.findFirst({ where: { invoiceId: id, status: { not: "Cancelled" } }, include: { receipts: requestReceipts } });
       if (request && (current.clientId !== client.id || current.contractId !== (contract?.id ?? null) ||
           current.installmentSlot !== legal.installmentSlot || dateKey(current.billingPeriodStart) !== dateKey(legal.billingPeriodStart) ||
           dateKey(current.billingPeriodEnd) !== dateKey(legal.billingPeriodEnd))) {
         throw new Error("Choose the original contract, billing period and installment on this linked payment request.");
       }
-      if (request?.receiptDate && (legal.billingMode !== "AdvancePayment" || dateKey(legal.advancePaymentDate) !== dateKey(request.receiptDate))) {
+      const lastReceipt = request?.receipts.at(-1);
+      if (lastReceipt && (legal.billingMode !== "AdvancePayment" || dateKey(legal.advancePaymentDate) !== dateKey(lastReceipt.receivedOn))) {
         throw new Error("Choose the received advance mode and retain the recorded receipt date on this draft.");
       }
       legal.vatTreatment ??= defaults.vatTreatment.value;
@@ -626,19 +666,50 @@ export class InvoiceService {
     return invoice.pdfUrl;
   }
 
+  static async previewInvoiceDeletion(scope: DeletionScope, tx: Prisma.TransactionClient = db) {
+    const filter = "invoiceId" in scope ? { id: scope.invoiceId } : { isArchived: false, status: { in: [...new Set(scope.statuses)].sort() } };
+    const records = (await tx.invoice.findMany({ where: filter, select: trashSelect, orderBy: { id: "asc" } })).map(describeDeletion);
+    if ("invoiceId" in scope && !records.length) throw new BillFlowActionError("Choose an existing invoice.");
+    return { invoices: records, previewToken: requestHash([filter, records]) };
+  }
+
+  static async deleteInvoices(scope: DeletionScope, approval: { previewToken: string; cancelUnpaidRequests: boolean },
+    actor: ConfigurationActor, transaction?: InvoiceTransaction) {
+    const remove = async (context: InvoiceTransaction) => {
+      const preview = await this.previewInvoiceDeletion(scope, context.tx);
+      if (preview.previewToken !== approval.previewToken) {
+        throw new BillFlowActionError("The invoices or payment requests changed. Review a new deletion preview before confirming.");
+      }
+      const blocked = preview.invoices.filter(({ blocker }) => blocker);
+      if ("invoiceId" in scope && blocked.length) throw new BillFlowActionError(blocked[0].blocker!);
+      const eligible = preview.invoices.filter(({ blocker }) => !blocker);
+      if (!approval.cancelUnpaidRequests && eligible.some(({ cancelPaymentRequest }) => cancelPaymentRequest)) {
+        throw new BillFlowActionError("Approve cancellation of the linked unpaid payment requests to move these invoices to Trash.");
+      }
+      const moved = [];
+      for (const invoice of eligible) {
+        const paymentRequest = invoice.cancelPaymentRequest
+          ? paymentRequestSummary(await cancelContractPaymentRequest(invoice.paymentRequest!.id, actor, context)) : null;
+        await this.setInvoiceTrash(invoice.id, true, actor, context);
+        moved.push({ ...invoice, paymentRequest });
+      }
+      return { moved, blocked };
+    };
+    return transaction ? remove(transaction) : invoiceTransaction(remove);
+  }
+
   static async setInvoiceTrash(id: string, inTrash: boolean, actor: ConfigurationActor, transaction?: InvoiceTransaction) {
     const change = async ({ tx }: InvoiceTransaction) => {
-      const invoice = await tx.invoice.findUnique({ where: { id }, select: {
-        id: true, invoiceNumber: true, status: true, isArchived: true, clientId: true, contractId: true, issuedAt: true,
-        installmentSlot: true, billingPeriodStart: true, paymentRequest: { select: { id: true } },
-        _count: { select: { payments: true } },
-      } });
-      if (!invoice || (invoice.status !== "Cancelled" && !isDraft(invoice))) {
+      const invoice = await tx.invoice.findUnique({ where: { id }, select: trashSelect });
+      if (!invoice) throw new BillFlowActionError("Choose an existing invoice.");
+      if (!inTrash && invoice.status !== "Cancelled" && !isDraft(invoice)) {
         throw new BillFlowActionError("Choose an unissued draft or a cancelled invoice.");
       }
       if (invoice.isArchived === inTrash) return invoice;
-      if (inTrash && isDraft(invoice) && invoice.paymentRequest) {
-        throw new BillFlowActionError("Review the linked contractual payment request before moving this draft to Trash.");
+      if (inTrash) {
+        const { blocker, cancelPaymentRequest } = describeDeletion(invoice);
+        if (blocker) throw new BillFlowActionError(blocker);
+        if (cancelPaymentRequest) throw new BillFlowActionError("Preview this draft’s deletion and approve cancellation of the linked contractual payment request.");
       }
       if (!inTrash && isDraft(invoice) && invoice.contractId && invoice.installmentSlot && invoice.billingPeriodStart &&
           await tx.invoice.findFirst({ where: { id: { not: id }, status: "Draft", isArchived: false,

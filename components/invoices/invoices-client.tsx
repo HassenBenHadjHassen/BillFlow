@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { InvoiceFormDialog } from "@/components/invoices/invoice-form-dialog";
-import { InvoiceTrashAction } from "./invoice-trash-action";
+import { BulkInvoiceTrashAction, InvoiceTrashAction } from "./invoice-trash-action";
 import { formatCurrency } from "@/lib/financial";
 import { format } from "date-fns";
 import type { ClientDTO } from "@/types";
@@ -55,6 +55,8 @@ export function InvoicesClient({ initialInvoices, clients = [], contracts = [], 
           {!trash && <Trash2 className="h-4 w-4" aria-hidden="true" />}{trash ? "Back to invoices" : "Trash"}
         </Link>
         {!trash && <>
+          {invoices.length > 0 && (statusFilter === "ALL" || statusFilter === "Draft" || statusFilter === "Cancelled") &&
+            <BulkInvoiceTrashAction key={statusFilter} status={statusFilter} />}
           <Button variant="outline" onClick={() => setDialogOpen(true)}><UploadCloud className="h-4 w-4" />Record existing</Button>
           <Link href="/invoices/new" className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-4 text-[13px] font-medium text-primary-foreground hover:opacity-90">
             <Plus className="h-4 w-4" />New invoice
