@@ -43,7 +43,32 @@ export function DraftCompliancePanel({ invoice, issuers, findings, installment }
   const [message, setMessage] = useState("");
   const [treatment, setTreatment] = useState(resolveVatTreatment(invoice.vatTreatment, invoice.vatNotice) ?? "");
   const [rows, setRows] = useState(invoice.items.map(({ id }) => id));
+  const [advanced, setAdvanced] = useState(false);
+  const [confirmIssue, setConfirmIssue] = useState(false);
   const addRow = () => setRows((current) => [...current, crypto.randomUUID()]);
+  const codes = new Set(findings.filter(({ severity }) => severity !== "Warning").map(({ code }) => code));
+  const needsDate = codes.has("service_date") && (!invoice.billingMode || invoice.billingMode === "Completed");
+  const needsOperation = codes.has("operation_type");
+  const needsOrder = codes.has("purchase_order") || codes.has("purchase_order_applicability");
+  const needsIssueDate = codes.has("issue_date");
+  const showQuickFix = needsDate || needsOperation || needsOrder || needsIssueDate;
+  async function saveMissing(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const currentDate = frenchDate();
+    setBusy(true);
+    try {
+      const purchaseOrder = String(form.get("purchaseOrder") ?? "").trim();
+      const result = await editInvoiceDraftAction(invoice.id, {
+        ...(needsDate && { serviceDate: form.get("serviceDate") }),
+        ...(needsOperation && { operationType: form.get("operationType") }),
+        ...(needsOrder && { purchaseOrder: purchaseOrder || null, purchaseOrderRequired: Boolean(purchaseOrder) }),
+        ...(needsIssueDate && { issueDate: currentDate, dueDate: String(form.get("dueDate")) }),
+      });
+      setMessage(result.success ? "Invoice details saved." : result.error);
+      if (result.success) router.refresh();
+    } finally { setBusy(false); }
+  }
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
@@ -90,28 +115,72 @@ export function DraftCompliancePanel({ invoice, issuers, findings, installment }
   const amounts = billingAmounts(invoice.items);
   const payable = (amount: number) => formatCurrency(amount, invoice.currency);
   async function issue() {
-    if (!window.confirm("Issue this saved draft and allocate its permanent invoice number?")) return;
     setBusy(true);
     try {
       const result = await updateInvoiceStatusAction(invoice.id, "Issued", true);
       setMessage(result.success ? "Invoice issued." : result.error ?? "Unable to issue.");
       if (result.success) router.refresh();
-    } finally { setBusy(false); }
+    } finally { setBusy(false); setConfirmIssue(false); }
   }
   const dates = [
     ["issueDate", "Proposed issue date", invoice.issueDate], ["dueDate", "Payment deadline", invoice.dueDate],
     ["serviceDate", "Service delivery date", invoice.serviceDate], ["advancePaymentDate", "Advance payment received on", invoice.advancePaymentDate],
     ["billingPeriodStart", "Service period starts", invoice.billingPeriodStart], ["billingPeriodEnd", "Service period ends", invoice.billingPeriodEnd],
   ] as const;
-  return <section className="bf-card p-5 space-y-4">
-    <div><h2 className="bf-section-title">Draft compliance</h2><p className="text-sm text-slate-500">Review details before assigning a final invoice number.</p></div>
-    <Findings findings={findings} />
-    <div className="flex flex-wrap gap-3 text-sm">
-      <Link className="bf-link" href={`/clients/${invoice.clientId}`}>Client billing profile</Link>
-      {invoice.contractId && <Link className="bf-link" href={`/contracts/${invoice.contractId}#invoice-terms`}>Contract issuer and terms</Link>}
-      <Link className="bf-link" href="/settings#legal-issuers">Legal issuer settings</Link>
+  return <section className="bf-card p-5 space-y-4" id="invoice-review">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2 className="bf-section-title">{codes.size ? "Details needed before issuing" : "Ready to issue"}</h2>
+        <p className="text-sm text-slate-500">{payable(invoice.total)} · Due {dateKey(invoice.dueDate)}</p>
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
+        {invoice.pdfUrl && <a className="bf-link" href={invoice.pdfUrl} target="_blank" rel="noreferrer">Preview draft PDF</a>}
+        <button type="button" className="bf-button-primary" disabled={busy || codes.size > 0 || confirmIssue} onClick={() => setConfirmIssue(true)}>Issue invoice</button>
+      </div>
     </div>
-    <form className="space-y-4" onSubmit={save}>
+    {confirmIssue && <div className="space-y-3 rounded-lg border border-border p-3" role="group" aria-label="Confirm invoice issuance">
+      <p className="text-sm">Issue this invoice for {payable(invoice.total)} and assign its permanent invoice number?</p>
+      <div className="flex flex-wrap gap-3">
+        <button type="button" className="bf-button-primary" disabled={busy || codes.size > 0} onClick={issue}>Confirm issuance</button>
+        <button type="button" className="bf-link" disabled={busy} onClick={() => setConfirmIssue(false)}>Continue reviewing</button>
+      </div>
+    </div>}
+    <Findings findings={findings} />
+    {codes.size > 0 && <div className="flex flex-wrap gap-3 text-sm">
+      {[...codes].some((code) => code.startsWith("client_")) &&
+        <Link className="bf-link" href={`/clients/${invoice.clientId}`}>Update client billing profile</Link>}
+      {invoice.contractId && [...codes].some((code) => code.startsWith("contract_") || code.startsWith("advance_")) &&
+        <Link className="bf-link" href={`/contracts/${invoice.contractId}#invoice-terms`}>Review contract terms</Link>}
+      {[...codes].some((code) => /^(issuer_|sequence_|company_registration|penalty_period)/.test(code)) &&
+        <Link className="bf-link" href="/settings#legal-issuers">Update issuer settings</Link>}
+      <button type="button" className="bf-link" onClick={() => setAdvanced(true)}>Edit draft details</button>
+    </div>}
+    {showQuickFix && <form className="space-y-3" onSubmit={saveMissing}>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {needsDate && <label className="bf-field">Actual service or delivery date
+          <input name="serviceDate" type="date" className="bf-input" max={frenchDate()} required />
+        </label>}
+        {needsOperation && <label className="bf-field">What are you billing for?
+          <select name="operationType" className="bf-select" defaultValue="" required>
+            <option value="">Choose one</option><option value="Services">Services</option>
+            <option value="Goods">Goods</option><option value="Mixed">Goods and services</option>
+          </select>
+        </label>}
+        {needsOrder && <label className="bf-field">{codes.has("purchase_order") ? "Customer purchase order number" : "Customer purchase order number, if one was issued"}
+          <input name="purchaseOrder" className="bf-input" maxLength={120} required={codes.has("purchase_order")} />
+          {!codes.has("purchase_order") && <span className="text-xs text-muted-foreground">Leave blank only if the customer issued no order.</span>}
+        </label>}
+        {needsIssueDate && <label className="bf-field">Payment deadline for issuance today
+          <input name="dueDate" type="date" className="bf-input" min={frenchDate()}
+            defaultValue={installment ? addBillingDays(frenchDate(), installment.paymentTerms) : undefined} required />
+        </label>}
+      </div>
+      <button className="bf-button-primary" disabled={busy}>Save details</button>
+    </form>}
+    {installment?.allowRequest && <button type="button" className="bf-link" disabled={busy} onClick={createRequest}>Create payment request</button>}
+    <details open={advanced} onToggle={(event) => setAdvanced(event.currentTarget.open)}>
+      <summary className="cursor-pointer text-sm font-medium">Edit invoice and billing options</summary>
+    <form className="space-y-4 pt-4" onSubmit={save}>
       <div className="grid gap-3 md:grid-cols-3">
         <label className="bf-field">Billing mode<select name="billingMode" className="bf-select" defaultValue={invoice.billingMode ?? "Completed"}>
           <option value="Completed">Completed services</option><option value="RecurringAdvance">Eligible recurring services in advance</option>
@@ -202,11 +271,10 @@ export function DraftCompliancePanel({ invoice, issuers, findings, installment }
       </dl>
       <label className="bf-field block">Notes<textarea className="block w-full border p-3 text-sm" name="notes" rows={3} maxLength={5000} defaultValue={invoice.notes ?? ""} /></label>
       <div className="flex flex-wrap gap-3">
-        <button className="bf-button-primary" disabled={busy}>Save draft and regenerate PDF</button>
-        <button type="button" className="bf-link" disabled={busy || findings.some(({ severity }) => severity !== "Warning")} onClick={issue}>Issue saved draft</button>
-        {installment?.allowRequest && <button type="button" className="bf-link" disabled={busy} onClick={createRequest}>Create payment request</button>}
+        <button className="bf-button-primary" disabled={busy}>Save draft</button>
       </div>
     </form>
+    </details>
     <p role="status" className="text-sm">{message}</p>
   </section>;
 }

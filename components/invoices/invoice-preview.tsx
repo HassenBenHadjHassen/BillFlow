@@ -2,7 +2,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { formatCurrency } from "@/lib/financial";
 import {
   getInvoiceLogo, invoiceBankDetails, invoiceBillingDetails,
-  invoiceFooter, invoiceLabels, invoicePaper, invoicePartyBlock, type InvoiceParty,
+  invoiceAccent, invoiceFooter, invoiceLabels, invoicePaper, invoicePartyBlock, type InvoiceParty,
 } from "@/lib/invoice";
 import type { InvoicePdfData } from "@/services/pdf.service";
 import { invoiceVatLegend } from "@/lib/invoice-compliance";
@@ -51,9 +51,10 @@ export function InvoicePreview({ company, client, contract, invoice, items }: Pr
   const notes = invoice.notes ?? company.invoiceNotes;
   const showUnitPrice = invoice.showUnitPrice !== false;
   const money = (amount: number) => formatCurrency(amount, invoice.currency);
+  const colors = { ...paperColors, "--invoice-accent": invoiceAccent(company.pdfTheme) } as CSSProperties;
 
   return (
-    <article lang="fr" aria-label="Aperçu de la facture" style={paperColors} className="flex aspect-[210/297] flex-col rounded border border-[var(--invoice-border)] bg-white p-4 text-xs text-[color:var(--invoice-ink)] shadow-sm [container-type:inline-size] sm:p-5">
+    <article lang="fr" aria-label="Aperçu de la facture" style={colors} className="flex aspect-[210/297] flex-col rounded border border-[var(--invoice-border)] bg-white p-4 text-xs text-[color:var(--invoice-ink)] shadow-sm [container-type:inline-size] sm:p-5">
       <header className="mb-4 flex items-start justify-between gap-3 border-b border-[var(--invoice-border)] pb-3.5">
         <div className="min-w-0 [overflow-wrap:anywhere]">
           <p className="text-[24px] font-bold leading-none tracking-wide">FACTURE</p>

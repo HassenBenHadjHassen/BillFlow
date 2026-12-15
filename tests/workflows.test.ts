@@ -148,11 +148,19 @@ describe("End-to-End Business Workflows", () => {
       where: { contractId: contract.id },
     });
     expect(recurringConfig).not.toBeNull();
+    expect(await RecurringBillingService.generateAllDueInvoices(true)).toMatchObject({ processed: 0 });
+    await db.$transaction((tx) => RecurringBillingService.configure(tx, {
+      contractId: contract.id, frequency: "Monthly", nextInvoiceDate: todayStr, amount: 1200, active: true, automaticDrafts: true,
+    }, { id: "workflow-owner", source: "dashboard" }));
 
     // 2. Generate recurring invoice for the due period
-    const firstRun = await RecurringBillingService.generateInvoice(recurringConfig!.id, true);
+    const automatic = await RecurringBillingService.generateAllDueInvoices(true);
+    expect(automatic).toMatchObject({ processed: 1, generated: 1 });
+    const firstRun = automatic.results[0].result;
     expect(firstRun.generated).toBe(true);
     expect(firstRun.invoiceId).toBeDefined();
+    expect(await db.invoice.findUnique({ where: { id: firstRun.invoiceId! }, include: { payments: true } }))
+      .toMatchObject({ status: "Draft", issuedAt: null, payments: [] });
 
     const invoiceCountBefore = await db.invoice.count({
       where: { contractId: contract.id },

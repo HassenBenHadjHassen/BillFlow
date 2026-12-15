@@ -3,6 +3,7 @@ import { SettingsService } from "@/services/settings.service";
 import { SettingsClient } from "@/components/settings/settings-client";
 import { InvoiceComplianceSettings } from "@/components/settings/invoice-compliance-settings";
 import { LegacyIssuerSetup } from "@/components/settings/legacy-issuer-setup";
+import { BillingPreferences } from "@/components/settings/billing-preferences";
 import Link from "next/link";
 import db from "@/lib/db";
 import { billingClientReadiness } from "@/services/issuer-configuration.service";
@@ -13,7 +14,7 @@ export default async function SettingsPage() {
   const session = await requireAuth();
   const [settings, issuers, periods, clients, contracts] = await Promise.all([
     SettingsService.getCompanySettings(),
-    db.invoiceIssuer.findMany({ orderBy: { legalName: "asc" } }),
+    db.invoiceIssuer.findMany({ where: { isArchived: false }, orderBy: { legalName: "asc" } }),
     db.invoicePenaltyPeriod.findMany({ orderBy: { startsOn: "desc" } }),
     billingClientReadiness(),
     db.contract.findMany({
@@ -25,6 +26,14 @@ export default async function SettingsPage() {
   const defaultIssuer = issuers.find(({ id }) => id === settings.defaultIssuerId);
   return <>
     <SettingsClient settings={settings} user={session} />
+    <BillingPreferences level="application" saved={settings.billingPreferences} />
+    <nav aria-label="Billing settings" className="flex flex-wrap gap-4">
+      <Link className="bf-link" href="#legal-issuers">Legal issuers</Link>
+      <Link className="bf-link" href="#tax-and-compliance">Tax and compliance</Link>
+      <Link className="bf-link" href="/contracts">Contract billing</Link>
+      <Link className="bf-link" href="/recurring">Recurring drafts</Link>
+      <Link className="bf-link" href="/invoice-compliance">Invoice audit</Link>
+    </nav>
     <section className="bf-card p-6 space-y-3" id="invoice-readiness">
       <h2 className="bf-section-title">Invoice configuration checklist</h2>
       <ul className="space-y-2 text-sm">

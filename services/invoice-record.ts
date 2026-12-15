@@ -8,6 +8,7 @@ import { StorageService } from "./storage.service";
 import { billingFindings } from "./contract-billing.service";
 import { calculateInvoiceTotals } from "@/lib/financial";
 import { readRecurringTerms, recurringPeriod } from "@/lib/contract-billing";
+import { chooseIssuerId, effectiveBilling } from "@/lib/billing-preferences";
 
 export type InvoiceTransaction = { tx: Prisma.TransactionClient; trackFile: (storagePath: string) => void };
 export const itemOrder = [{ position: "asc" }, { createdAt: "asc" }] satisfies Prisma.InvoiceItemOrderByWithRelationInput[];
@@ -19,22 +20,29 @@ export type InvoiceRecord = Prisma.InvoiceGetPayload<{ include: typeof invoiceIn
 
 export async function resolveDraftIssuer(
   tx: Prisma.TransactionClient, issuerId: string | null | undefined, contract: { issuerId: string | null } | null,
-  client: { country: string | null }, allowDefault: boolean,
+  client: { country: string | null; billingPreferences?: unknown }, allowDefault: boolean,
+  defaultIssuerId?: string | null,
 ) {
   if (issuerId && contract?.issuerId && issuerId !== contract.issuerId) {
     throw new Error("Choose the issuer named on this contract, or review the contract’s issuer association.");
   }
-  const selected = issuerId ?? contract?.issuerId;
-  if (selected) {
-    const issuer = await tx.invoiceIssuer.findUnique({ where: { id: selected } });
-    if (!issuer) throw new Error("Choose a configured legal issuer.");
-    return issuer;
-  }
-  // An unassigned contract needs its own review, even when a standalone default exists.
-  if (contract || !allowDefault || !isFrench(client.country)) return null;
-  const settings = await tx.companySettings.findFirst({ orderBy: { id: "asc" }, select: { defaultIssuer: true } });
-  const issuer = settings?.defaultIssuer;
-  return issuer && isFrench(issuer.country) ? issuer : null;
+  const selected = chooseIssuerId(issuerId, contract, allowDefault ? client : null, defaultIssuerId).value;
+  if (!selected) return null;
+  const issuer = await tx.invoiceIssuer.findFirst({ where: { id: selected, isArchived: false } });
+  if (!issuer) throw new Error("Choose an active legal issuer.");
+  return issuer;
+}
+
+export async function resolveInvoiceContext(tx: Prisma.TransactionClient, input: { clientId: string; contractId?: string | null; issuerId?: string | null }) {
+  const [client, contract, application] = await Promise.all([
+    tx.client.findFirst({ where: { id: input.clientId, isArchived: false } }),
+    input.contractId ? tx.contract.findFirst({ where: { id: input.contractId, clientId: input.clientId, isArchived: false } }) : null,
+    tx.companySettings.findFirst({ orderBy: { id: "asc" } }),
+  ]);
+  if (!client) throw new Error("Choose an active client.");
+  if (input.contractId && !contract) throw new Error("Choose an active contract belonging to this client.");
+  const issuer = await resolveDraftIssuer(tx, input.issuerId, contract, client, input.issuerId !== null, application?.defaultIssuerId);
+  return { client, contract, issuer, application };
 }
 
 export function isDraft(invoice: { status: string; issuedAt?: Date | null; source?: string | null; _count?: { payments: number } }) {
@@ -58,19 +66,17 @@ export async function invoiceTransaction<T>(work: (transaction: InvoiceTransacti
 export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, record: InvoiceRecord, actualIssueDate?: string, replacingId?: string) {
   const { client, contract, items } = record;
   const issuer = record.issuer ?? (contract?.issuerId ? await tx.invoiceIssuer.findUnique({ where: { id: contract.issuerId } }) : null);
-  const invoiceReference = record.purchaseOrder?.trim();
-  const contractReference = contract?.purchaseOrderRequired === false ? null : contract?.purchaseOrder?.trim();
-  const purchaseOrderRequired = record.purchaseOrderRequired ?? (invoiceReference ? true : undefined) ??
-    contract?.purchaseOrderRequired ?? (contractReference ? true : undefined) ?? client.purchaseOrderRequired;
-  const purchaseOrder = purchaseOrderRequired === false ? null : invoiceReference || contractReference || null;
+  const application = await tx.companySettings.findFirst({ orderBy: { id: "asc" }, select: { billingPreferences: true } });
+  const defaults = effectiveBilling({ invoice: { purchaseOrder: record.purchaseOrder, purchaseOrderRequired: record.purchaseOrderRequired },
+    client, contract, issuer, application });
   const contractRateConflict = record.latePenaltyRate != null && (
     (contract?.latePenaltyRate != null && contract.latePenaltyRate !== record.latePenaltyRate) ||
     (contract?.latePenaltyBasis != null && contract.latePenaltyBasis !== "Fixed")
   );
   const invoice = {
     ...record,
-    purchaseOrder,
-    purchaseOrderRequired,
+    purchaseOrder: defaults.purchaseOrder.value,
+    purchaseOrderRequired: defaults.purchaseOrderRequired.value,
     paymentMethod: record.paymentMethod ?? contract?.paymentMethod ?? issuer?.paymentMethod ?? null,
     earlyDiscount: record.earlyDiscount ?? contract?.earlyDiscount,
     latePenaltyRate: record.latePenaltyRate ?? contract?.latePenaltyRate,
@@ -118,6 +124,7 @@ export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, recor
   if (contractRateConflict) {
     findings.push({ code: "contract_penalty_conflict", message: "The invoice late-payment rate conflicts with the contract. Verify the agreed clause.", severity: "Review" });
   }
+  if (issuer?.isArchived) findings.push({ code: "issuer_archived", message: "Choose an active legal issuer before issuing this draft.", severity: "Error" });
   const recurringTerms = readRecurringTerms(contract?.recurringInvoiceTerms);
   const schedule = recurringTerms && recurringPeriod(recurringTerms, dateKey(invoice.billingPeriodStart));
   const contractualDate = schedule?.installments.find(({ slot }) => slot === invoice.installmentSlot)?.date;
@@ -138,7 +145,7 @@ export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, recor
       address: issuer.address, billingAddress: issuer.billingAddress, city: issuer.city, postalCode: issuer.postalCode,
       siren: registrationDigits(issuer.siren), siret: registrationDigits(issuer.siret), registration: issuer.registration,
       shareCapital: issuer.shareCapital, vatNumber: issuer.vatNumber, email: issuer.email, phone: normalizeBillingPhone(issuer.phone, issuer.country),
-      bankName: issuer.bankName, iban: issuer.iban, bic: issuer.bic, logo: issuer.logo,
+      bankName: issuer.bankName, iban: issuer.iban, bic: issuer.bic, logo: issuer.logo, pdfTheme: defaults.pdfTheme.value,
     } : { companyName: "Émetteur à confirmer" },
     client: {
       companyName: assignedClient.companyName, contactName: assignedClient.contactName, address: assignedClient.address,

@@ -1,10 +1,12 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import type { InvoiceIssuer, Prisma } from "@prisma/client";
+import { Prisma, type InvoiceIssuer } from "@prisma/client";
 import { z } from "zod";
+import { applicationBillingPreferences, clientBillingPreferences, commonBillingPreferences,
+  issuerBillingPreferences, readPreferences } from "@/lib/billing-preferences";
 import db from "@/lib/db";
 import { dateKey, frenchDate, frenchPenaltyPeriod, isFrench, normalizeBillingPhone, registrationDigits, validSiren, validSiret, verifiedPenaltyPeriods } from "@/lib/invoice-compliance";
 import { readRecurringTerms } from "@/lib/contract-billing";
-import { ClientSchema, ContractInvoiceTermsFields, IssuerFields, IssuerSchema, NumberingCutoverFields, PenaltyPeriodSchema } from "@/schemas";
+import { ClientSchema, CompanySettingsSchema, ContractInvoiceTermsFields, IssuerFields, IssuerSchema, NumberingCutoverFields, PenaltyPeriodSchema } from "@/schemas";
 import { ClientService } from "./client.service";
 import { ContractService } from "./contract.service";
 import { billingClientReadiness } from "./issuer-configuration.service";
@@ -17,6 +19,19 @@ const setAsFrenchDefault = z.boolean().optional().describe("True sets the French
 const issuerPatch = IssuerFields.partial().strict();
 const clientPatch = ClientSchema.partial().strict();
 const ratePatch = PenaltyPeriodSchema.omit({ startsOn: true }).partial().strict();
+export const resettableSettings = { defaultCurrency: "EUR", defaultPaymentTerms: 30, defaultTaxRate: 20, estimatedTaxRate: 13,
+  invoicePrefix: "INV", invoiceNotes: null } as const;
+const resetFields = z.enum(["defaultCurrency", "defaultPaymentTerms", "defaultTaxRate", "estimatedTaxRate", "invoicePrefix", "invoiceNotes", "billingPreferences"]);
+const applicationPatch = CompanySettingsSchema.partial().extend({
+  defaultCurrency: z.string().regex(/^[A-Z]{3}$/).optional(),
+  defaultTaxRate: z.number().finite().min(0).max(100).optional(),
+  defaultPaymentTerms: z.number().int().min(0).max(365).optional(),
+}).strict();
+
+export async function applicationSettings(tx: Pick<Prisma.TransactionClient, "companySettings"> = db) {
+  const saved = await tx.companySettings.findFirst({ orderBy: { id: "asc" } });
+  return saved ?? { ...resettableSettings, id: 1, companyName: "My Business", country: "France", defaultIssuerId: null, billingPreferences: null };
+}
 
 export const configInputs = {
   create_invoice_issuer: z.object({ profile: IssuerFields.strict(), setAsFrenchDefault, evidence }),
@@ -26,6 +41,15 @@ export const configInputs = {
   create_payment_rate_period: z.object({ period: PenaltyPeriodSchema.strict(), evidence }),
   update_payment_rate_period: z.object({ startsOn: PenaltyPeriodSchema.shape.startsOn, changes: ratePatch, evidence }),
   approve_numbering_cutover: NumberingCutoverFields.extend({ issuerId: id }),
+  update_application_settings: z.object({ changes: applicationPatch }),
+  reset_configuration_defaults: z.object({ fields: z.array(resetFields).min(1).max(resetFields.options.length) }),
+  archive_invoice_issuer: z.object({ issuerId: id, evidence }),
+  set_billing_preferences: z.object({ scope: z.discriminatedUnion("level", [
+    z.object({ level: z.literal("application"), changes: applicationBillingPreferences }).strict(),
+    z.object({ level: z.literal("issuer"), id, changes: issuerBillingPreferences }).strict(),
+    z.object({ level: z.literal("client"), id, changes: clientBillingPreferences }).strict(),
+    z.object({ level: z.literal("contract"), id, changes: commonBillingPreferences }).strict(),
+  ]) }),
 };
 
 export const ConfigurationProposal = z.discriminatedUnion("action", [
@@ -36,9 +60,14 @@ export const ConfigurationProposal = z.discriminatedUnion("action", [
   configInputs.create_payment_rate_period.extend({ action: z.literal("create_payment_rate_period") }).strict(),
   configInputs.update_payment_rate_period.extend({ action: z.literal("update_payment_rate_period") }).strict(),
   configInputs.approve_numbering_cutover.extend({ action: z.literal("approve_numbering_cutover") }).strict(),
+  configInputs.update_application_settings.extend({ action: z.literal("update_application_settings") }).strict(),
+  configInputs.reset_configuration_defaults.extend({ action: z.literal("reset_configuration_defaults") }).strict(),
+  configInputs.archive_invoice_issuer.extend({ action: z.literal("archive_invoice_issuer") }).strict(),
+  configInputs.set_billing_preferences.extend({ action: z.literal("set_billing_preferences") }).strict(),
 ]);
 
 type Proposal = z.infer<typeof ConfigurationProposal>;
+export const ConfigurationBatch = z.array(ConfigurationProposal).min(1).max(15);
 type Plan = { before: Fields; after: Fields; state?: unknown; apply: () => Promise<string> };
 type IssuerInput = z.input<typeof IssuerFields>;
 const issuerFieldNames = Object.keys(IssuerFields.shape) as (keyof IssuerInput)[];
@@ -48,7 +77,7 @@ export class ConfigurationError extends Error {}
 
 export function issuerDetails(issuer: InvoiceIssuer, defaultIssuerId?: string | null, includeBanking = false) {
   const { bankName, iban, bic, logo: _logo, ...profile } = issuer;
-  return { ...profile, isDefault: issuer.id === defaultIssuerId, banking: includeBanking ? { bankName, iban, bic } : {
+  return { ...profile, logoRecorded: Boolean(_logo), isDefault: issuer.id === defaultIssuerId, banking: includeBanking ? { bankName, iban, bic } : {
     bankNameRecorded: Boolean(bankName), ibanEnding: iban?.replace(/\s/g, "").slice(-4) ?? null, bicRecorded: Boolean(bic),
   } };
 }
@@ -69,11 +98,15 @@ function requireFrenchRegistration(issuer: Pick<InvoiceIssuer, "country" | "sire
 }
 
 export async function setFrenchDefault(tx: Prisma.TransactionClient, issuerId: string | null, actor?: Actor) {
-  const settings = await tx.companySettings.findFirst({ orderBy: { id: "asc" }, select: { id: true, defaultIssuerId: true } });
-  if (!settings) throw new ConfigurationError("Set up the business profile before choosing a French default.");
-  if (issuerId) requireFrenchRegistration(await tx.invoiceIssuer.findUniqueOrThrow({ where: { id: issuerId } }));
+  const settings = await applicationSettings(tx);
+  if (issuerId) {
+    const issuer = await tx.invoiceIssuer.findFirst({ where: { id: issuerId, isArchived: false } });
+    if (!issuer) throw new ConfigurationError("Choose an active legal issuer.");
+    requireFrenchRegistration(issuer);
+  }
   if (settings.defaultIssuerId !== issuerId) {
-    await tx.companySettings.update({ where: { id: settings.id }, data: { defaultIssuerId: issuerId } });
+    await tx.companySettings.upsert({ where: { id: settings.id }, create: { id: settings.id, defaultIssuerId: issuerId },
+      update: { defaultIssuerId: issuerId } });
     if (actor) await auditConfiguration(tx, actor, "set_french_default", String(settings.id),
       { defaultIssuerId: settings.defaultIssuerId }, { defaultIssuerId: issuerId });
   }
@@ -81,7 +114,7 @@ export async function setFrenchDefault(tx: Prisma.TransactionClient, issuerId: s
 
 async function issuerPlan(tx: Prisma.TransactionClient, actor: Actor, issuerId: string | undefined, changes: Partial<IssuerInput>, makeDefault?: boolean): Promise<Plan> {
   const current = issuerId ? await tx.invoiceIssuer.findUnique({ where: { id: issuerId } }) : null;
-  if (issuerId && !current) throw new ConfigurationError("Choose a configured legal issuer.");
+  if (issuerId && (!current || current.isArchived)) throw new ConfigurationError("Choose an active legal issuer.");
   const before = current ? Object.fromEntries(issuerFieldNames.map((field) => [field, current[field]])) : {};
   const candidate = IssuerSchema.parse({ ...before, ...changes });
   const { siren, siret, companyName, ...details } = candidate;
@@ -99,7 +132,6 @@ async function issuerPlan(tx: Prisma.TransactionClient, actor: Actor, issuerId: 
   const changesDefault = makeDefault === true || (makeDefault === false && issuerId != null && settings?.defaultIssuerId === issuerId);
   if (makeDefault) {
     requireFrenchRegistration(normalized);
-    if (!settings) throw new ConfigurationError("Set up the business profile before choosing a French default.");
   }
   return { before: { ...before, ...(settings && { frenchDefaultIssuer: settings.defaultIssuerId }) },
     after: { ...patch, ...(changesDefault && { frenchDefaultIssuer: makeDefault ? issuerId ?? "New issuer" : null }) }, state: current,
@@ -113,7 +145,7 @@ async function issuerPlan(tx: Prisma.TransactionClient, actor: Actor, issuerId: 
 
 async function cutoverPlan(tx: Prisma.TransactionClient, actor: Actor, issuerId: string, values: z.infer<typeof NumberingCutoverFields>): Promise<Plan> {
   const issuer = await tx.invoiceIssuer.findUnique({ where: { id: issuerId } });
-  if (!issuer) throw new ConfigurationError("Choose a configured legal issuer.");
+  if (!issuer || issuer.isArchived) throw new ConfigurationError("Choose an active legal issuer.");
   requireFrenchRegistration(issuer);
   if (issuer.cutoverApprovedAt) throw new ConfigurationError("This issuer’s numbering cutover has already been approved.");
   const lastDate = values.lastIssueDate && dateKey(values.lastIssueDate);
@@ -155,6 +187,69 @@ async function createPlan(tx: Prisma.TransactionClient, proposal: Proposal, acto
     case "create_invoice_issuer": return issuerPlan(tx, actor, undefined, proposal.profile, proposal.setAsFrenchDefault);
     case "update_invoice_issuer": return issuerPlan(tx, actor, recordId(proposal.issuerId, "issuer"), proposal.changes, proposal.setAsFrenchDefault);
     case "approve_numbering_cutover": return cutoverPlan(tx, actor, recordId(proposal.issuerId, "issuer"), proposal);
+    case "update_application_settings":
+    case "reset_configuration_defaults": {
+      const current = await applicationSettings(tx);
+      const after = proposal.action === "update_application_settings" ? proposal.changes : Object.fromEntries(
+        proposal.fields.map((field) => [field, field === "billingPreferences" ? null : resettableSettings[field]]));
+      const { billingPreferences: _reset, ...profile } = after as Record<string, unknown>;
+      const data = { ...profile, ...(_reset === null && { billingPreferences: Prisma.DbNull }) };
+      return { before: current, after, apply: async () => {
+        await tx.companySettings.upsert({ where: { id: current.id }, create: { id: current.id, ...data }, update: data });
+        return String(current.id);
+      } };
+    }
+    case "set_billing_preferences": {
+      const { scope } = proposal;
+      const settings = scope.level === "application" ? await applicationSettings(tx) : null;
+      const id = scope.level === "application" ? String(settings!.id) : recordId(scope.id, scope.level);
+      const select = { billingPreferences: true } as const;
+      const record = scope.level === "application" ? settings
+        : scope.level === "issuer" ? await tx.invoiceIssuer.findFirst({ where: { id, isArchived: false }, select })
+        : scope.level === "client" ? await tx.client.findFirst({ where: { id, isArchived: false }, select })
+        : await tx.contract.findFirst({ where: { id, isArchived: false }, select });
+      if (!record) throw new ConfigurationError("Choose an active record for the billing preferences.");
+      const changes = { ...scope.changes };
+      if (scope.level === "client" && scope.changes.issuerId) {
+        const issuerId = recordId(scope.changes.issuerId, "issuer");
+        if (!await tx.invoiceIssuer.findFirst({ where: { id: issuerId, isArchived: false } })) {
+          throw new ConfigurationError("Choose an active legal issuer for this client.");
+        }
+        Object.assign(changes, { issuerId });
+      }
+      const before = (record.billingPreferences ?? {}) as Fields;
+      const merged = Object.fromEntries(Object.entries({ ...before, ...changes }).filter(([, value]) => value != null)) as Prisma.InputJsonObject;
+      const data = { billingPreferences: merged };
+      return { before, after: changes, apply: async () => {
+        if (scope.level === "application") await tx.companySettings.upsert({ where: { id: settings!.id },
+          create: { id: settings!.id, ...data }, update: data });
+        else if (scope.level === "issuer") await tx.invoiceIssuer.update({ where: { id }, data });
+        else if (scope.level === "client") await tx.client.update({ where: { id }, data });
+        else await tx.contract.update({ where: { id }, data });
+        return id;
+      } };
+    }
+    case "archive_invoice_issuer": {
+      const id = recordId(proposal.issuerId, "issuer");
+      const [issuer, settings, contracts, drafts, clients] = await Promise.all([
+        tx.invoiceIssuer.findUnique({ where: { id } }), applicationSettings(tx),
+        tx.contract.count({ where: { issuerId: id, isArchived: false, status: { in: ["Draft", "Active", "ExpiringSoon"] } } }),
+        tx.invoice.count({ where: { issuerId: id, isArchived: false, status: "Draft" } }),
+        tx.client.findMany({ where: { isArchived: false }, select: { billingPreferences: true } }),
+      ]);
+      if (!issuer || issuer.isArchived) throw new ConfigurationError("Choose an active legal issuer.");
+      if (contracts || drafts || clients.some((client) => readPreferences(clientBillingPreferences, client.billingPreferences).issuerId === id)) {
+        throw new ConfigurationError("Resolve the issuer’s active contracts, drafts and client preferences before archiving it.");
+      }
+      return { before: { isArchived: false, defaultIssuerId: settings.defaultIssuerId }, after: { isArchived: true },
+        apply: async () => {
+          await tx.invoiceIssuer.update({ where: { id }, data: { isArchived: true } });
+          await tx.companySettings.updateMany({ where: { defaultIssuerId: id }, data: { defaultIssuerId: null } });
+          if (settings.defaultIssuerId === id) await auditConfiguration(tx, actor, "set_french_default", String(settings.id),
+            { defaultIssuerId: id }, { defaultIssuerId: null });
+          return id;
+        } };
+    }
     case "update_client": {
       const id = recordId(proposal.clientId, "client");
       const client = await tx.client.findFirst({ where: { id, isArchived: false } });
@@ -178,7 +273,7 @@ async function createPlan(tx: Prisma.TransactionClient, proposal: Proposal, acto
       const changes = { ...proposal.changes };
       if (changes.issuerId) {
         changes.issuerId = recordId(changes.issuerId, "issuer");
-        if (!await tx.invoiceIssuer.findUnique({ where: { id: changes.issuerId }, select: { id: true } })) {
+        if (!await tx.invoiceIssuer.findFirst({ where: { id: changes.issuerId, isArchived: false }, select: { id: true } })) {
           throw new ConfigurationError("Choose a configured legal issuer for this contract.");
         }
         if (!contract.issuerId && !contract.latePenaltyBasis && !changes.latePenaltyBasis) {
@@ -209,10 +304,10 @@ async function createPlan(tx: Prisma.TransactionClient, proposal: Proposal, acto
 
 const previewLifetime = 15 * 60 * 1000;
 
-function receipt(proposal: Proposal, actor: Actor, plan: Plan, expires: number) {
+function receipt(proposal: Proposal | Proposal[], actor: Actor, plans: Plan[], expires: number) {
   const secret = process.env.BETTER_AUTH_SECRET || process.env.AUTH_SECRET;
   if (!secret) throw new ConfigurationError("Configuration approval is unavailable. Check the BillFlow server secret.");
-  return createHmac("sha256", secret).update(JSON.stringify([actor.id, proposal, plan.before, plan.after, plan.state, expires])).digest("hex");
+  return createHmac("sha256", secret).update(JSON.stringify([actor.id, proposal, plans.map(({ before, after, state }) => [before, after, state]), expires])).digest("hex");
 }
 
 export async function previewConfiguration(proposal: Proposal, actor: Actor) {
@@ -221,21 +316,21 @@ export async function previewConfiguration(proposal: Proposal, actor: Actor) {
     const changes = describeConfigurationChanges(plan.before, plan.after, true);
     if (!changes.length) throw new ConfigurationError("Provide at least one configuration change.");
     const expires = Date.now() + previewLifetime;
-    return { action: proposal.action, changes, expiresAt: new Date(expires).toISOString(), previewToken: `${expires}.${receipt(proposal, actor, plan, expires)}`,
+    return { action: proposal.action, changes, expiresAt: new Date(expires).toISOString(), previewToken: `${expires}.${receipt(proposal, actor, [plan], expires)}`,
       ...(proposal.action === "approve_numbering_cutover" && { series: (plan.state as { issuer: InvoiceIssuer }).issuer.sequencePrefix }) };
   });
 }
 
-export async function applyConfiguration(tx: Prisma.TransactionClient, proposal: Proposal, actor: Actor, previewToken?: string) {
-  const plan = await createPlan(tx, proposal, actor);
-  if (actor.source === "mcp") {
+function verifyPreview(proposal: Proposal | Proposal[], actor: Actor, plans: Plan[], previewToken?: string) {
     const [expiresText, signature] = (previewToken ?? "").split(".");
     const expires = Number(expiresText);
     if (!Number.isSafeInteger(expires) || expires <= Date.now() || !signature || !/^[a-f0-9]{64}$/.test(signature) ||
-      !timingSafeEqual(Buffer.from(signature), Buffer.from(receipt(proposal, actor, plan, expires)))) {
+      !timingSafeEqual(Buffer.from(signature), Buffer.from(receipt(proposal, actor, plans, expires)))) {
       throw new ConfigurationError("The preview expired or the configuration changed. Review a new preview before applying.");
     }
-  }
+}
+
+async function applyPlan(tx: Prisma.TransactionClient, proposal: Proposal, plan: Plan, actor: Actor) {
   const changed = changedFields(plan.before, plan.after);
   if (!changed.length && actor.source === "mcp") throw new ConfigurationError("Provide at least one configuration change.");
   const id = await plan.apply();
@@ -243,10 +338,81 @@ export async function applyConfiguration(tx: Prisma.TransactionClient, proposal:
   return { id, changed };
 }
 
+export async function applyConfiguration(tx: Prisma.TransactionClient, proposal: Proposal, actor: Actor, previewToken?: string) {
+  const plan = await createPlan(tx, proposal, actor);
+  if (actor.source === "mcp") verifyPreview(proposal, actor, [plan], previewToken);
+  return applyPlan(tx, proposal, plan, actor);
+}
+
+function configurationTarget(proposal: Proposal) {
+  switch (proposal.action) {
+    case "update_application_settings":
+    case "reset_configuration_defaults": return "application";
+    case "set_billing_preferences": return proposal.scope.level === "application" ? "application"
+      : proposal.scope.level + ":" + recordId(proposal.scope.id, proposal.scope.level);
+    case "create_invoice_issuer": return "new-issuer:" + proposal.profile.sequencePrefix;
+    case "update_invoice_issuer":
+    case "approve_numbering_cutover":
+    case "archive_invoice_issuer": return "issuer:" + recordId(proposal.issuerId, "issuer");
+    case "update_client": return "client:" + recordId(proposal.clientId, "client");
+    case "update_contract_invoice_terms": return "contract:" + recordId(proposal.contractId, "contract");
+    case "create_payment_rate_period": return "rate:" + proposal.period.startsOn;
+    case "update_payment_rate_period": return "rate:" + proposal.startsOn;
+  }
+}
+
+async function batchPlans(tx: Prisma.TransactionClient, proposals: Proposal[], actor: Actor) {
+  const targets = proposals.map(configurationTarget);
+  if (proposals.filter((proposal) => "setAsFrenchDefault" in proposal && proposal.setAsFrenchDefault != null).length > 1) {
+    throw new ConfigurationError("Choose one change to the default issuer per batch.");
+  }
+  const plans = await Promise.all(proposals.map((proposal) => createPlan(tx, proposal, actor)));
+  const paths = new Set<string>();
+  for (const [index, plan] of plans.entries()) {
+    const fields = changedFields(plan.before, plan.after);
+    if (!fields.length) throw new ConfigurationError("Each proposal must change at least one setting.");
+    for (const field of fields) {
+      const property = proposals[index].action === "set_billing_preferences" ? "billingPreferences." + field : field;
+      const path = targets[index] + "." + property;
+      if ([...paths].some((existing) => existing === path || existing.startsWith(path + ".") || path.startsWith(existing + "."))) {
+        throw new ConfigurationError("Combine changes to the same setting into one proposal or review them in order.");
+      }
+      paths.add(path);
+    }
+  }
+  return { targets, plans };
+}
+
+export async function previewConfigurationBatch(proposals: Proposal[], actor: Actor) {
+  return db.$transaction(async (tx) => {
+    const { targets, plans } = await batchPlans(tx, proposals, actor);
+    const expires = Date.now() + previewLifetime;
+    return { changes: plans.map((plan, index) => ({ action: proposals[index].action, target: targets[index],
+      changes: describeConfigurationChanges(plan.before, plan.after, true) })),
+      expiresAt: new Date(expires).toISOString(), previewToken: `${expires}.${receipt(proposals, actor, plans, expires)}` };
+  });
+}
+
+export async function applyConfigurationBatch(tx: Prisma.TransactionClient, proposals: Proposal[], actor: Actor, previewToken: string) {
+  const { plans } = await batchPlans(tx, proposals, actor);
+  verifyPreview(proposals, actor, plans, previewToken);
+  const changes = [];
+  for (const [index, proposal] of proposals.entries()) {
+    // Revalidate dependencies affected by earlier actions in this transaction.
+    const current = await createPlan(tx, proposal, actor);
+    if (JSON.stringify(describeConfigurationChanges(current.before, current.after, true)) !==
+        JSON.stringify(describeConfigurationChanges(plans[index].before, plans[index].after, true))) {
+      throw new ConfigurationError("Two proposals affect each other. Review dependent changes in order.");
+    }
+    changes.push({ action: proposal.action, ...await applyPlan(tx, proposal, current, actor) });
+  }
+  return { changes };
+}
+
 export async function readiness() {
   const [settings, issuers, clients, contracts, ratePeriods] = await Promise.all([
     db.companySettings.findFirst({ orderBy: { id: "asc" }, select: { defaultIssuerId: true } }),
-    db.invoiceIssuer.findMany({ orderBy: { legalName: "asc" } }),
+    db.invoiceIssuer.findMany({ where: { isArchived: false }, orderBy: { legalName: "asc" } }),
     billingClientReadiness(),
     db.contract.findMany({ where: { isArchived: false, status: "Active" }, select: {
       id: true, title: true, contractNumber: true, issuerId: true, latePenaltyBasis: true, purchaseOrderRequired: true,

@@ -6,6 +6,20 @@ import type { InvoiceIssuer, InvoicePenaltyPeriod } from "@prisma/client";
 import { approveCutoverAction, saveIssuerAction, savePenaltyPeriodAction, setDefaultIssuerAction } from "@/actions/invoice-compliance.actions";
 import { dateKey, isFrench, VAT_TREATMENTS, verifiedPenaltyPeriods } from "@/lib/invoice-compliance";
 import { PaymentMethodSelect } from "@/components/invoices/invoice-term-fields";
+import { BillingPreferences } from "./billing-preferences";
+import { archiveIssuerAction } from "@/actions/settings.actions";
+import { getInvoiceLogo } from "@/lib/invoice";
+
+async function issuerLogo(file: File) {
+  if (file.size > 1_000_000 || !["image/png", "image/jpeg"].includes(file.type)) return null;
+  const data = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+  return getInvoiceLogo(data) ?? null;
+}
 
 const textFields = {
   legalName: "Legal name", legalForm: "Legal form (EI for an entrepreneur individuel)", companyName: "Commercial name",
@@ -46,11 +60,21 @@ export function InvoiceComplianceSettings({ issuers, periods, defaultIssuerId }:
           {issuers.map(({ id, legalName }) => <option key={id} value={id}>{legalName}{id === defaultIssuerId ? " (French default)" : ""}</option>)}
         </select>
       </label>
-      <form key={selected} className="space-y-4" onSubmit={(event) => submit(event, (values) => saveIssuerAction(issuer?.id ?? null, {
-        ...Object.fromEntries(values), businessSize: values.get("businessSize") || null, paymentMethod: values.get("paymentMethod") || null,
-        defaultVatTreatment: values.get("defaultVatTreatment") || null, defaultCurrency: values.get("defaultCurrency") || null,
-        latePenaltyRate: values.get("latePenaltyRate") ? Number(values.get("latePenaltyRate")) : null,
-      }), "Issuer profile saved.")}>
+      <form key={selected} className="space-y-4" onSubmit={(event) => submit(event, async (values) => {
+        const file = values.get("logoFile");
+        const removeLogo = values.has("removeLogo");
+        const newLogo = file instanceof File && file.size > 0;
+        const logo = newLogo ? await issuerLogo(file).catch(() => null) : null;
+        if (newLogo && !logo) return { success: false, error: "Choose a PNG or JPEG up to 1 MB." };
+        values.delete("logoFile");
+        values.delete("removeLogo");
+        return saveIssuerAction(issuer?.id ?? null, {
+          ...Object.fromEntries(values), businessSize: values.get("businessSize") || null, paymentMethod: values.get("paymentMethod") || null,
+          defaultVatTreatment: values.get("defaultVatTreatment") || null, defaultCurrency: values.get("defaultCurrency") || null,
+          latePenaltyRate: values.get("latePenaltyRate") ? Number(values.get("latePenaltyRate")) : null,
+          ...(newLogo || removeLogo ? { logo } : {}),
+        });
+      }, "Issuer profile saved.")}>
         <div className="grid gap-3 md:grid-cols-3">
           {Object.entries(textFields).map(([field, label]) => {
             const name = field as keyof typeof textFields;
@@ -79,6 +103,8 @@ export function InvoiceComplianceSettings({ issuers, periods, defaultIssuerId }:
           </label>
           <label className="bf-field">Default currency<input className="bf-input" name="defaultCurrency" maxLength={3} defaultValue={issuer?.defaultCurrency ?? ""} placeholder="EUR" /></label>
           <label className="bf-field">Payment method <PaymentMethodSelect value={issuer?.paymentMethod} /></label>
+          <label className="bf-field">Invoice logo<input type="file" name="logoFile" accept="image/png,image/jpeg" className="bf-input" /></label>
+          {issuer?.logo && <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="removeLogo" />Remove saved logo</label>}
         </div>
         <button className="bf-button-primary" disabled={busy}>Save issuer</button>
       </form>
@@ -101,7 +127,20 @@ export function InvoiceComplianceSettings({ issuers, periods, defaultIssuerId }:
         </form>
       )}
       {issuer?.cutoverApprovedAt && <p className="text-sm">Approved series {issuer.sequencePrefix}. Last allocated number {issuer.sequenceNumber}.</p>}
-      <form className="space-y-3 border-t border-border pt-5" onSubmit={(event) => submit(event, (values) => savePenaltyPeriodAction({
+      {issuer && <BillingPreferences key={issuer.id} level="issuer" recordId={issuer.id} saved={issuer.billingPreferences} />}
+      {issuer && <details className="text-sm">
+        <summary className="cursor-pointer">Archive issuer</summary>
+        <form className="space-y-3 pt-3" onSubmit={(event) => submit(event, async (values) => {
+          if (!window.confirm(`Archive ${issuer.legalName} for future billing?`)) return { success: false, error: "Archive cancelled." };
+          const result = await archiveIssuerAction(issuer.id, String(values.get("reason")));
+          if (result.success) setSelected("");
+          return result;
+        }, "Issuer archived.")}>
+          <label className="bf-field">Reason for archiving<input name="reason" className="bf-input" required minLength={15} /></label>
+          <button className="bf-button-primary" disabled={busy}>Archive issuer</button>
+        </form>
+      </details>}
+      <form id="tax-and-compliance" className="space-y-3 border-t border-border pt-5" onSubmit={(event) => submit(event, (values) => savePenaltyPeriodAction({
         startsOn: values.get("startsOn"), ecbRate: Number(values.get("ecbRate")), legalRate: Number(values.get("legalRate")), sourceUrl: values.get("sourceUrl"),
       }), "Verified rate period added.")}>
         <h3 className="font-semibold">French payment rate periods</h3>

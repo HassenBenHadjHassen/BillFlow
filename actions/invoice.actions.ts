@@ -4,6 +4,7 @@ import { requireAuth } from "@/lib/auth";
 import { InvoiceSchema, SaveInvoiceSchema, UpdateInvoicePaymentDateSchema } from "@/schemas";
 import { InvoiceService } from "@/services/invoice.service";
 import { revalidatePath } from "next/cache";
+import { runMutation } from "@/lib/mcp/mutations";
 
 export async function saveInvoiceAction(input: unknown) {
   await requireAuth();
@@ -81,15 +82,21 @@ export async function attachInvoicePdfAction(invoiceId: string, formData: FormDa
   }
 }
 
-export async function createInvoiceAction(formData: unknown) {
-  await requireAuth();
+export async function createInvoiceAction(formData: unknown, requestId?: string) {
+  const user = await requireAuth();
   const parse = InvoiceSchema.safeParse(formData);
   if (!parse.success) {
     return { success: false, error: parse.error.errors[0]?.message || "Validation failed" };
   }
 
   try {
-    const invoice = await InvoiceService.createInvoice(parse.data);
+    if (requestId && !/^[a-f0-9-]{36}$/i.test(requestId)) return { success: false, error: "Reload the invoice form and try again." };
+    const invoice = requestId
+      ? await runMutation("dashboard_create_invoice", requestId, { actorId: user.id, ...parse.data }, async (transaction) => {
+        const { id, clientId, contractId, invoiceNumber } = await InvoiceService.createInvoice(parse.data, { transaction });
+        return { id, clientId, contractId, invoiceNumber };
+      })
+      : await InvoiceService.createInvoice(parse.data);
     revalidatePath("/invoices");
     revalidatePath(`/clients/${invoice.clientId}`);
     if (invoice.contractId) revalidatePath(`/contracts/${invoice.contractId}`);

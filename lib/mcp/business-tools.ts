@@ -6,8 +6,12 @@ import { z } from "zod";
 import db from "@/lib/db";
 import { calculateInvoiceTotals, calculateItemTotal, roundMoney } from "@/lib/financial";
 import { INVOICE_TAX_RATE } from "@/lib/invoice";
-import { ClientSchema, ContractAdvanceReceiptFields, HistoricalInstallmentFields, InvoiceFields, InvoiceItemSchema, InvoiceSchema, PaymentSchema, PrepareInstallmentFields } from "@/schemas";
+import { ClientSchema, ContractAdvanceReceiptFields, ContractSchema, DocumentClassification, HistoricalInstallmentFields, InvoiceFields, InvoiceItemSchema,
+  InvoiceSchema, PaymentSchema, PrepareInstallmentFields, RecurringScheduleFields } from "@/schemas";
 import { ClientService } from "@/services/client.service";
+import { ContractService } from "@/services/contract.service";
+import { RecurringBillingService } from "@/services/recurring.service";
+import { previewInvoiceReminder } from "@/services/invoice-notification.service";
 import { DocumentService } from "@/services/document.service";
 import { InvoiceService } from "@/services/invoice.service";
 import { PaymentService } from "@/services/payment.service";
@@ -39,6 +43,16 @@ const date = z.string().date().describe("Calendar date in YYYY-MM-DD format (UTC
 const currency = z.string().regex(/^[A-Z]{3}$/);
 const invoicePatch = InvoiceFields.partial().extend({ vatNotice: InvoiceFields.shape.vatNotice.nullable() }).strict();
 const documentTypes = z.enum(["Contract", "SignedContract", "Invoice", "Receipt", "Quote", "TaxDocument", "Identification", "Other"]);
+const contractDetails = ContractSchema.pick({ clientId: true, title: true, contractNumber: true, description: true,
+  startDate: true, endDate: true, renewalDate: true, signedDate: true, amount: true, currency: true, billingFrequency: true,
+  paymentTerms: true, status: true, notes: true }).extend({ startDate: date, currency: currency.default("EUR"),
+  endDate: date.nullable().optional(), renewalDate: date.nullable().optional(), signedDate: date.nullable().optional() });
+
+function ownerId(auth: AuthInfo) {
+  const id = auth.extra?.ownerId;
+  if (typeof id !== "string" || !id) throw new ConfigurationError("A BillFlow owner connection is required.");
+  return id;
+}
 
 function result(data: Record<string, unknown>): CallToolResult {
   return { structuredContent: data, content: [{ type: "text", text: JSON.stringify(data) }] };
@@ -195,10 +209,11 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
   });
   server.registerTool("list_invoice_issuers", {
     description: "List configured legal issuers, including the French default and numbering readiness.",
+    inputSchema: { includeArchived: z.boolean().default(false) },
     annotations: READ_ONLY, _meta: readMeta,
-  }, async () => {
+  }, async ({ includeArchived }) => {
     const [issuers, settings] = await db.$transaction([
-      db.invoiceIssuer.findMany({ orderBy: { legalName: "asc" }, select: { id: true, legalName: true, legalForm: true, country: true,
+      db.invoiceIssuer.findMany({ where: includeArchived ? {} : { isArchived: false }, orderBy: { legalName: "asc" }, select: { id: true, legalName: true, legalForm: true, country: true, isArchived: true,
         siren: true, siret: true, defaultVatTreatment: true, defaultCurrency: true, paymentMethod: true, cutoverApprovedAt: true } }),
       db.companySettings.findFirst({ orderBy: { id: "asc" }, select: { defaultIssuerId: true } }),
     ]);
@@ -219,7 +234,7 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     } catch { return unavailable("The historical audit could not read the invoice register."); }
   });
   server.registerTool("preview_invoice_correction", {
-    description: "Preview a proposed correction using a prepared draft. Shows whether a credit note is required and how receipts will be reconciled. The owner approves the proposal in the dashboard.",
+    description: "Preview a correction using a prepared draft, including the required method, receipts and blockers. Present the review to the owner before applying the correction with its fingerprint.",
     inputSchema: { invoiceId: recordId, draftId: recordId }, annotations: READ_ONLY, _meta: readMeta,
   }, async ({ invoiceId, draftId }) => {
     try { return result(await InvoiceCorrectionService.preview({ originalId: key(invoiceId, "invoice"), draftId: key(draftId, "invoice") })); }
@@ -233,6 +248,45 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
   // The local stdio server retains its read-only trust boundary.
   if (!oauthScopes) return;
   registerConfigurationReads(server, base, oauthScopes);
+  server.registerTool("preview_invoice", {
+    description: "Review a saved draft, its invoice lines, PDF link and issuance findings before authorizing issuance.",
+    inputSchema: { invoiceId: recordId }, annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ invoiceId }) => {
+    const id = key(invoiceId, "invoice");
+    try {
+      const { invoice, findings } = await InvoiceService.previewDraft(id);
+      return result({ ...invoiceResult(invoice), issueDate: dateKey(invoice.issueDate), dueDate: dateKey(invoice.dueDate),
+        items: invoice.items, subtotal: invoice.subtotal, taxAmount: invoice.taxAmount, findings,
+        pdfUrl: invoice.pdfUrl && new URL(invoice.pdfUrl, base).href, url: url(base, "invoice", id) });
+    } catch { return unavailable("Choose an active draft invoice."); }
+  });
+  server.registerTool("get_payment_request", {
+    description: "Read a contractual payment request by its invoice ID, including receipt status and the PDF link.",
+    inputSchema: { invoiceId: recordId }, annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ invoiceId }) => {
+    const request = await db.contractPaymentRequest.findUnique({ where: { invoiceId: key(invoiceId, "invoice") } });
+    if (!request) return unavailable("Choose a draft or invoice with a contractual payment request.");
+    const { invoice } = request.snapshot as unknown as InvoicePdfData;
+    return result({ id: request.id, invoiceId: request.invoiceId, contractId: request.contractId, reference: request.reference,
+      createdAt: request.createdAt, receivedOn: request.receiptDate, receiptReference: request.receiptReference,
+      total: invoice.total, currency: invoice.currency,
+      pdfUrl: new URL(`/api/payment-requests/${encodeURIComponent(request.id)}`, base).href });
+  });
+  server.registerTool("list_recurring_draft_schedules", {
+    description: "Inspect periodic draft schedules and whether each is opted into automatic preparation. Reviewed multi-installment terms are available through get_contract_invoice_terms and list_contract_installments.",
+    inputSchema: { contractId: recordId.optional() }, annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ contractId }) => result({ schedules: await db.recurringBilling.findMany({
+    where: { ...(contractId && { contractId: key(contractId, "contract") }), contract: { isArchived: false } },
+    include: { contract: { select: { title: true, contractNumber: true, status: true } } },
+    orderBy: { nextInvoiceDate: "asc" }, take: 100,
+  }) }));
+  server.registerTool("preview_invoice_reminder", {
+    description: "Preview the reminder message and check its configured timing for an issued invoice with a balance. This returns a draft message for owner review.",
+    inputSchema: { invoiceId: recordId }, annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ invoiceId }) => {
+    const reminder = await previewInvoiceReminder(key(invoiceId, "invoice"));
+    return reminder ? result(reminder) : unavailable("Choose an issued invoice with an outstanding balance and a verified recipient.");
+  });
   const scopes = [MCP_SCOPE, MCP_WRITE_SCOPE];
   const writeMeta = { securitySchemes: [{ type: "oauth2", scopes }] };
   const writeAnnotation = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -259,11 +313,72 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
         if (error instanceof BillFlowActionError) return unavailable(error.message);
         if (error instanceof ConfigurationError) return unavailable(error.message);
         if (error instanceof z.ZodError) return unavailable(error.issues.map((issue) => issue.message).join(" "));
-        if (error instanceof Error && /^(Choose |An invoice |The invoice total |Upload rejected:|Invalid .* file:|File .*not supported|File type .*not supported)/.test(error.message)) return unavailable(error.message);
+        if (error instanceof Error && /^(Choose |An invoice |The invoice total |The invoice, draft or payments changed|Upload rejected:|Invalid .* file:|File .*not supported|File type .*not supported)/.test(error.message)) return unavailable(error.message);
         return unavailable("BillFlow could not complete this action. Check the original record and reuse the same request ID if retrying.");
       }
     });
   }
+
+  writeTool("configure_recurring_draft_schedule", "Create, update, enable or disable a periodic draft schedule after owner approval. Automatic preparation produces draft PDFs.",
+    RecurringScheduleFields.extend({ requestId, confirmed: confirmation }), async ({ requestId, confirmed: _confirmed, ...values }, auth) => {
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      const input = { ...values, contractId: key(values.contractId, "contract") };
+      return runMutation("configure_recurring_draft_schedule", requestId, { actorId: actor.id, input }, async ({ tx }) => ({
+        schedule: await RecurringBillingService.configure(tx, input, actor),
+      }));
+    });
+
+  writeTool("prepare_recurring_draft", "Prepare a draft for the next period of a recurring draft schedule after owner approval.",
+    z.object({ requestId, confirmed: confirmation, scheduleId: recordId, force: z.boolean().default(false) }),
+    async ({ requestId, scheduleId, force }, auth) =>
+      runMutation("prepare_recurring_draft", requestId, { actorId: ownerId(auth), scheduleId, force },
+        async (transaction) => ({ ...await RecurringBillingService.generateInvoice(scheduleId, force, transaction) })));
+
+  writeTool("classify_document", "Change classification or associations for an available vault document after approval. Invoice originals and payment evidence are protected.",
+    z.object({ requestId, documentId: recordId, confirmed: confirmation, changes: DocumentClassification }),
+    async ({ requestId, documentId, changes }, auth) => {
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      const id = key(documentId, "document");
+      const patch = DocumentClassification.parse(Object.fromEntries(Object.entries(changes).map(([field, value]) => [
+        field, value && field.endsWith("Id") ? key(value, field.slice(0, -2)) : value,
+      ])));
+      return runMutation("classify_document", requestId, { actorId: actor.id, id, patch }, async ({ tx }) => {
+        const { previous, saved } = await DocumentService.classify(id, patch, tx);
+        const { type, clientId, contractId, invoiceId, paymentId } = saved;
+        const classification = { type, clientId, contractId, invoiceId, paymentId };
+        await auditConfiguration(tx, actor, "classify_document", id, previous, classification);
+        return { id, ...classification, url: url(base, "document", id) };
+      });
+    });
+
+  writeTool("create_contract", "Create a contract after owner approval. Configure reviewed legal and recurring terms after creation.",
+    contractDetails.extend({ requestId, confirmed: confirmation }), async ({ requestId, confirmed: _confirmed, ...values }, auth) => {
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      const input = ContractSchema.parse({ ...values, clientId: key(values.clientId, "client") });
+      return runMutation("create_contract", requestId, { actorId: actor.id, input }, async ({ tx }) => {
+        const contract = await ContractService.createContract(input, null, tx);
+        await auditConfiguration(tx, actor, "create_contract", contract.id, {}, input);
+        return { id: contract.id, contractNumber: contract.contractNumber, url: new URL(`/contracts/${contract.id}`, base).href };
+      });
+    });
+
+  writeTool("update_contract", "Update the contract record after approval. Use update_contract_invoice_terms for reviewed billing preferences and installment agreements.",
+    z.object({ requestId, confirmed: confirmation, contractId: recordId,
+      changes: contractDetails.omit({ clientId: true, currency: true, paymentTerms: true }).partial().strict() }),
+    async ({ requestId, contractId, changes }, auth) => {
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      const id = key(contractId, "contract");
+      return runMutation("update_contract", requestId, { actorId: actor.id, id, changes }, async ({ tx }) => {
+        const current = await tx.contract.findFirst({ where: { id, isArchived: false } });
+        if (!current) throw new ConfigurationError("Choose an active contract.");
+        const start = changes.startDate ?? dateKey(current.startDate);
+        const end = changes.endDate === undefined ? dateKey(current.endDate) : changes.endDate;
+        if (end && end < start) throw new ConfigurationError("Choose a contract end date on or after its start.");
+        const contract = await ContractService.updateContract(id, changes, undefined, tx);
+        await auditConfiguration(tx, actor, "update_contract", id, current, changes);
+        return { id, contractNumber: contract.contractNumber, url: new URL(`/contracts/${id}`, base).href };
+      });
+    });
 
   writeTool("create_client", "Register a client in BillFlow after explicit approval of the company and billing details.",
     ClientSchema.extend({ requestId, confirmed: confirmation }), async ({ requestId, confirmed: _confirmed, ...input }, auth) => {
@@ -302,6 +417,19 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     }, { destructive: true });
 
   const confirmedInvoice = z.object({ requestId, invoiceId: recordId, confirmed: confirmation });
+  writeTool("apply_invoice_correction", "Apply the previously previewed correction after explicit owner approval of its method, reason and payment treatment. Issuance is permanent. Email delivery requires separate approval.",
+    z.object({ requestId, confirmed: confirmation, invoiceId: recordId, draftId: recordId, fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+      reason: z.string().trim().min(10).max(2000), method: z.enum(["Replacement", "CreditNoteAndReplacement"]) }),
+    async ({ requestId, invoiceId, draftId, fingerprint, reason, method }, auth) => {
+      const input = { originalId: key(invoiceId, "invoice"), draftId: key(draftId, "invoice") };
+      const actorId = ownerId(auth);
+      return runMutation("apply_invoice_correction", requestId, { input, actorId, fingerprint, reason, method }, async (transaction) => {
+        const approval = await InvoiceCorrectionService.approve(input, actorId, reason, true, { fingerprint, tx: transaction.tx });
+        const record = await InvoiceCorrectionService.issue(approval.id, method, transaction);
+        return { id: record.id, originalId: record.originalId, creditNoteId: record.creditNoteId, replacementId: record.replacementId };
+      });
+    }, { destructive: true });
+
   writeTool("regenerate_draft_invoice_pdf", "Regenerate the current draft PDF after the user confirms the draft. The invoice stays in draft.",
     confirmedInvoice, async ({ requestId, invoiceId }) => {
       const id = key(invoiceId, "invoice");

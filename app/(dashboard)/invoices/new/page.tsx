@@ -28,7 +28,7 @@ export default async function NewInvoicePage({
     ClientService.getClients(),
     ContractService.getContracts(),
     mode === "import" ? null : SettingsService.getCompanySettings(),
-    db.invoiceIssuer.findMany({ orderBy: { legalName: "asc" } }),
+    mode === "import" ? [] : db.invoiceIssuer.findMany({ where: { isArchived: false }, orderBy: { legalName: "asc" } }),
   ]);
 
   const initialAmount = amount?.trim() && Number.isFinite(Number(amount)) && Number(amount) >= 0 ? Number(amount) : undefined;
@@ -47,11 +47,14 @@ export default async function NewInvoicePage({
   }
   return (
     <InvoiceBuilder
-      clients={clients}
-      contracts={contracts.map(({ id, clientId, title, contractNumber, currency, paymentTerms, amount, issuerId, vatTreatment, invoiceTaxRate, paymentMethod }) => ({
-        id, clientId, title, contractNumber, currency, paymentTerms, amount, issuerId, vatTreatment, invoiceTaxRate, paymentMethod,
+      clients={clients.map(({ id, companyName, contactName, address, city, postalCode, country, email, phone, siret, vatNumber, billingAddress,
+        siren, billingPreferences, purchaseOrderRequired }) => ({ id, companyName, contactName, address, city, postalCode, country,
+        email, phone, siret, vatNumber, billingAddress, siren, billingPreferences, purchaseOrderRequired }))}
+      contracts={contracts.map(({ id, clientId, title, contractNumber, currency, paymentTerms, amount, issuerId, vatTreatment, invoiceTaxRate, paymentMethod, billingPreferences }) => ({
+        id, clientId, title, contractNumber, currency, paymentTerms, amount, issuerId, vatTreatment, invoiceTaxRate, paymentMethod, billingPreferences,
       }))}
-      company={company}
+      company={{ defaultCurrency: company.defaultCurrency, defaultPaymentTerms: company.defaultPaymentTerms,
+        defaultTaxRate: company.defaultTaxRate, billingPreferences: company.billingPreferences }}
       issuers={issuers}
       defaultIssuerId={company.defaultIssuerId}
       today={frenchDate()}

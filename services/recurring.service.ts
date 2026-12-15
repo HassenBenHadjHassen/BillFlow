@@ -1,9 +1,13 @@
 import db from "@/lib/db";
+import type { Prisma } from "@prisma/client";
+import type { z } from "zod";
+import { RecurringScheduleFields } from "@/schemas";
+import { auditConfiguration, type ConfigurationActor } from "./configuration-audit.service";
 import { addMonths, addYears, subDays, startOfDay, endOfDay } from "date-fns";
 import { INVOICE_TAX_RATE } from "@/lib/invoice";
 import { dateKey, frenchDate } from "@/lib/invoice-compliance";
 import { InvoiceService } from "./invoice.service";
-import { invoiceTransaction } from "./invoice-record";
+import { invoiceTransaction, type InvoiceTransaction } from "./invoice-record";
 
 export interface RecurringGenerationResult {
   generated: boolean;
@@ -13,6 +17,21 @@ export interface RecurringGenerationResult {
 }
 
 export class RecurringBillingService {
+  static async configure(tx: Prisma.TransactionClient, input: z.infer<typeof RecurringScheduleFields>, actor: ConfigurationActor) {
+    const { contractId, ...schedule } = RecurringScheduleFields.parse(input);
+    const contract = await tx.contract.findFirst({ where: { id: contractId, isArchived: false }, include: { recurringBilling: true } });
+    if (!contract) throw new Error("Choose an active contract.");
+    if (schedule.active && contract.recurringInvoiceTerms) throw new Error("Choose the reviewed installment workflow for this contract.");
+    const nextInvoiceDate = new Date(schedule.nextInvoiceDate);
+    if (nextInvoiceDate < contract.startDate || (schedule.active && contract.endDate && nextInvoiceDate > contract.endDate)) {
+      throw new Error("Choose a preparation date within the contract term.");
+    }
+    const data = { ...schedule, nextInvoiceDate, currency: contract.currency };
+    const saved = await tx.recurringBilling.upsert({ where: { contractId }, create: { contractId, ...data }, update: data });
+    await auditConfiguration(tx, actor, "configure_recurring_drafts", contractId, contract.recurringBilling ?? {}, data);
+    return saved;
+  }
+
   /**
    * Calculates the billing period start, end, and next date based on frequency
    */
@@ -72,8 +91,9 @@ export class RecurringBillingService {
   /**
    * Idempotently generates an invoice for a specific recurring billing configuration
    */
-  static async generateInvoice(recurringId: string, force: boolean = false): Promise<RecurringGenerationResult> {
-    const config = await db.recurringBilling.findUnique({
+  static async generateInvoice(recurringId: string, force: boolean = false, transaction?: InvoiceTransaction, automatic = false): Promise<RecurringGenerationResult> {
+    const database = transaction?.tx ?? db;
+    const config = await database.recurringBilling.findUnique({
       where: { id: recurringId },
       include: { contract: { include: { client: true } } },
     });
@@ -82,7 +102,7 @@ export class RecurringBillingService {
       return { generated: false, reason: "Recurring billing configuration not found" };
     }
 
-    if (!config.active) {
+    if (!config.active || (automatic && !config.automaticDrafts)) {
       return { generated: false, reason: "Recurring configuration is inactive" };
     }
 
@@ -90,7 +110,7 @@ export class RecurringBillingService {
     if (contract.recurringInvoiceTerms) {
       return { generated: false, reason: "Prepare this contract’s installments from its reviewed invoice schedule." };
     }
-    if (contract.status !== "Active") {
+    if (contract.status !== "Active" || contract.isArchived || contract.client.isArchived) {
       return { generated: false, reason: `Contract is not Active (current status: ${contract.status})` };
     }
 
@@ -107,17 +127,19 @@ export class RecurringBillingService {
 
     // Check if contract has ended
     if (contract.endDate && periodStart > new Date(contract.endDate)) {
-      await db.recurringBilling.update({
-        where: { id: config.id },
+      await database.recurringBilling.updateMany({
+        where: { id: config.id, updatedAt: config.updatedAt },
         data: { active: false },
       });
       return { generated: false, reason: "Contract end date has passed. Recurring billing deactivated." };
     }
 
-    return invoiceTransaction(async (transaction) => {
-      const { tx } = transaction;
+    const generate = async (context: InvoiceTransaction) => {
+      const { tx } = context;
       const claimed = await tx.recurringBilling.updateMany({
-        where: { id: config.id, active: true, nextInvoiceDate: config.nextInvoiceDate },
+        where: { id: config.id, active: true, nextInvoiceDate: config.nextInvoiceDate, updatedAt: config.updatedAt,
+          amount: config.amount, frequency: config.frequency, currency: config.currency, automaticDrafts: config.automaticDrafts,
+          contract: { status: "Active", isArchived: false } },
         data: { lastInvoiceDate: periodStart, nextInvoiceDate: nextDate },
       });
       const existingInvoice = await tx.invoice.findFirst({
@@ -170,21 +192,22 @@ export class RecurringBillingService {
             taxRate: contract.invoiceTaxRate ?? INVOICE_TAX_RATE,
           },
         ],
-      }, { transaction });
+      }, { transaction: context });
 
       return {
         generated: true,
         invoiceId: invoice.id,
         invoiceNumber: invoice.invoiceNumber,
       };
-    });
+    };
+    return transaction ? generate(transaction) : invoiceTransaction(generate);
   }
 
   /**
    * Generates all invoices currently due across all active contracts
    * Strictly idempotent: executing multiple times will never create duplicates
    */
-  static async generateAllDueInvoices(): Promise<{
+  static async generateAllDueInvoices(automatic = false): Promise<{
     processed: number;
     generated: number;
     skipped: number;
@@ -194,6 +217,7 @@ export class RecurringBillingService {
     const dueConfigs = await db.recurringBilling.findMany({
       where: {
         active: true,
+        ...(automatic && { automaticDrafts: true }),
         nextInvoiceDate: {
           lte: endOfDay(now),
         },
@@ -212,7 +236,7 @@ export class RecurringBillingService {
     let skippedCount = 0;
 
     for (const config of dueConfigs) {
-      const res = await this.generateInvoice(config.id, false);
+      const res = await this.generateInvoice(config.id, false, undefined, automatic);
       results.push({
         contractTitle: config.contract.title,
         result: res,

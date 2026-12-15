@@ -44,8 +44,6 @@ export function SettingsClient({
   const [defaultTaxRate, setDefaultTaxRate] = React.useState(settings.defaultTaxRate);
   const [estimatedTaxRate, setEstimatedTaxRate] = React.useState(settings.estimatedTaxRate?.toString() ?? "");
   const [defaultPaymentTerms, setDefaultPaymentTerms] = React.useState(settings.defaultPaymentTerms);
-  const [invoicePrefix, setInvoicePrefix] = React.useState(settings.invoicePrefix || "INV");
-  const [invoiceNotes, setInvoiceNotes] = React.useState(settings.invoiceNotes || "");
 
   // Profile State
   const [isSavingProfile, setIsSavingProfile] = React.useState(false);
@@ -99,8 +97,7 @@ export function SettingsClient({
         defaultTaxRate: Number(defaultTaxRate),
         estimatedTaxRate: estimatedTaxRate === "" ? null : Number(estimatedTaxRate),
         defaultPaymentTerms: Number(defaultPaymentTerms),
-        invoicePrefix,
-        invoiceNotes: invoiceNotes || null,
+        invoicePrefix: settings.invoicePrefix,
       });
 
       if (res.success) {
@@ -278,29 +275,23 @@ export function SettingsClient({
 
             <Card>
               <CardHeader>
-                <CardTitle>Invoice Numbering &amp; Defaults</CardTitle>
-                <CardDescription>
-                  Configure prefix formatting and standard commercial terms.
-                </CardDescription>
+                <CardTitle>Invoice defaults</CardTitle>
               </CardHeader>
               <CardContent className="space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div className="space-y-1">
-                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">Invoice Prefix</label>
-                    <Input value={invoicePrefix} onChange={(e) => setInvoicePrefix(e.target.value)} />
+                    <label htmlFor="default-payment-terms" className="text-xs font-semibold text-slate-700 dark:text-slate-300">Payment deadline (days)</label>
+                    <Input id="default-payment-terms" type="number" min={0} max={365} value={defaultPaymentTerms}
+                      onChange={(e) => setDefaultPaymentTerms(Number(e.target.value))} />
                   </div>
 
                   <div className="space-y-1">
                     <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">Default Currency</label>
-                    <select
+                    <input
                       value={defaultCurrency}
                       onChange={(e) => setDefaultCurrency(e.target.value)}
-                      className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-900 dark:text-slate-100 outline-none focus:border-indigo-500"
-                    >
-                      <option value="EUR">EUR (€)</option>
-                      <option value="USD">USD ($)</option>
-                      <option value="GBP">GBP (£)</option>
-                    </select>
+                      pattern="[A-Z]{3}" maxLength={3} required className="bf-input"
+                    />
                   </div>
 
                   <div className="space-y-1">
@@ -313,15 +304,6 @@ export function SettingsClient({
                     />
                   </div>
 
-                  <div className="space-y-1 sm:col-span-3">
-                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">Default Invoice Terms / Notes</label>
-                    <textarea
-                      rows={3}
-                      value={invoiceNotes}
-                      onChange={(e) => setInvoiceNotes(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-indigo-500"
-                    />
-                  </div>
                 </div>
               </CardContent>
             </Card>

@@ -37,9 +37,11 @@ import { format } from "date-fns";
 export function InvoiceDetailClient({
   invoice,
   availableContracts = [],
+  review,
 }: {
   invoice: any;
   availableContracts?: any[];
+  review?: React.ReactNode;
 }) {
   const router = useRouter();
   const editable = invoice.status === "Draft" && !invoice.issuedAt && !invoice.isArchived && !invoice.payments?.length;
@@ -205,11 +207,10 @@ export function InvoiceDetailClient({
       case "Paid":
         return <Badge variant="success">Paid</Badge>;
       case "Issued":
+      case "Sent":
         return <Badge>Issued</Badge>;
       case "Superseded":
         return <Badge variant="outline">Superseded</Badge>;
-      case "Sent":
-        return <Badge variant="indigo">Sent</Badge>;
       case "PartiallyPaid":
         return <Badge variant="warning">Partially Paid</Badge>;
       case "Overdue":
@@ -285,11 +286,11 @@ export function InvoiceDetailClient({
 
           {invoice.pdfUrl ? (
             <>
-              <a href={invoice.pdfUrl} target="_blank" rel="noopener noreferrer">
+              {!editable && <a href={invoice.pdfUrl} target="_blank" rel="noopener noreferrer">
                 <Button variant="outline" size="sm" className="gap-1.5">
                   <ExternalLink className="h-3.5 w-3.5" /> Open / Download PDF
                 </Button>
-              </a>
+              </a>}
               {editable && <Button
                 variant="outline"
                 size="sm"
@@ -328,6 +329,8 @@ export function InvoiceDetailClient({
           )}
         </div>
       </div>
+
+      {review}
 
       {/* 3 Metric Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

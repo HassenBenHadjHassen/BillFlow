@@ -1,9 +1,42 @@
 import db from "@/lib/db";
+import type { Prisma } from "@prisma/client";
+import type { z } from "zod";
+import { DocumentClassification } from "@/schemas";
 import { randomUUID } from "node:crypto";
 import { isDraft } from "./invoice-record";
 import { StorageService } from "./storage.service";
 
 export class DocumentService {
+  static async classify(id: string, patch: z.infer<typeof DocumentClassification>, tx: Prisma.TransactionClient) {
+    const document = await tx.document.findUniqueOrThrow({ where: { id }, include: { invoice: true } });
+    if (document.isArchived || document.type === "Invoice" || document.paymentId || (document.invoice && !isDraft(document.invoice)) ||
+        await tx.invoice.findFirst({ where: { pdfUrl: document.fileUrl }, select: { id: true } })) {
+      throw new Error("Choose an active document outside the issued invoice and payment evidence records.");
+    }
+    if (patch.type === "Invoice") throw new Error("Choose the invoice import workflow to register evidence as an invoice.");
+    const contractId = patch.contractId === undefined ? document.contractId : patch.contractId;
+    const invoiceId = patch.invoiceId === undefined ? document.invoiceId : patch.invoiceId;
+    const [contract, invoice, payment] = await Promise.all([
+      contractId ? tx.contract.findUniqueOrThrow({ where: { id: contractId }, select: { clientId: true, isArchived: true } }) : null,
+      invoiceId ? tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, select: { clientId: true, contractId: true, isArchived: true } }) : null,
+      patch.paymentId ? tx.payment.findUniqueOrThrow({ where: { id: patch.paymentId }, select: { invoiceId: true,
+        invoice: { select: { clientId: true, contractId: true, isArchived: true } } } }) : null,
+    ]);
+    const linkedInvoice = payment?.invoice ?? invoice;
+    const clientId = patch.clientId === undefined ? linkedInvoice?.clientId ?? contract?.clientId ?? document.clientId : patch.clientId;
+    if ((contract && (contract.isArchived || contract.clientId !== clientId)) ||
+      (linkedInvoice && (linkedInvoice.isArchived || linkedInvoice.clientId !== clientId ||
+        (contractId !== null && linkedInvoice.contractId !== contractId))) ||
+      (payment && invoiceId && payment.invoiceId !== invoiceId) ||
+      (clientId && !await tx.client.findFirst({ where: { id: clientId, isArchived: false }, select: { id: true } }))) {
+      throw new Error("Choose consistent active client, contract, invoice and payment associations.");
+    }
+    const data = { type: patch.type, clientId, contractId: contractId ?? linkedInvoice?.contractId ?? null,
+      invoiceId: payment?.invoiceId ?? invoiceId, paymentId: patch.paymentId };
+    const saved = await tx.document.update({ where: { id }, data });
+    return { previous: document, saved };
+  }
+
   static async getDocuments(filters?: {
     type?: string;
     clientId?: string;
@@ -36,7 +69,7 @@ export class DocumentService {
       include: {
         client: { select: { id: true, companyName: true } },
         contract: { select: { id: true, title: true, contractNumber: true } },
-        invoice: { select: { id: true, invoiceNumber: true } },
+        invoice: { select: { id: true, invoiceNumber: true, status: true, issuedAt: true } },
       },
     });
   }

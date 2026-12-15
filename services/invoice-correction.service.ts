@@ -102,20 +102,26 @@ async function proposedCorrection(tx: Prisma.TransactionClient, { originalId, dr
 
 export class InvoiceCorrectionService {
   static async preview(input: CorrectionInput) {
-    return db.$transaction(async (tx) => (await proposedCorrection(tx, input)).review, { timeout: 15_000 });
+    return db.$transaction(async (tx) => {
+      const { review, fingerprint } = await proposedCorrection(tx, input);
+      return { ...review, fingerprint };
+    }, { timeout: 15_000 });
   }
 
-  static async approve(input: CorrectionInput, approvedBy: string, reason: string, confirmed: boolean) {
+  static async approve(input: CorrectionInput, approvedBy: string, reason: string, confirmed: boolean,
+    options?: { fingerprint: string; tx: Prisma.TransactionClient }) {
     if (!confirmed || reason.trim().length < 10) throw new Error("Confirm the reviewed accounting treatment and record the reason.");
-    return db.$transaction(async (tx) => {
+    const approve = async (tx: Prisma.TransactionClient) => {
       const preview = await proposedCorrection(tx, input);
+      if (options && options.fingerprint !== preview.fingerprint) throw new Error("The invoice, draft or payments changed after review. Preview the correction again.");
       const blockers = preview.review.findings.filter(({ severity }) => severity !== "Warning");
       if (blockers.length) throw new InvoiceComplianceError(blockers);
       return tx.invoiceCorrectionApproval.create({
         data: { ...input, fingerprint: preview.fingerprint, reason: reason.trim(), approvedBy },
         select: { id: true },
       });
-    }, { timeout: 15_000 });
+    };
+    return options ? approve(options.tx) : db.$transaction(approve, { timeout: 15_000 });
   }
 
   static async issue(approvalId: string, expectedMethod?: "Replacement" | "CreditNoteAndReplacement", transaction?: InvoiceTransaction) {

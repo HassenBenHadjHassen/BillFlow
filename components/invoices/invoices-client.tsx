@@ -13,9 +13,12 @@ import type { ClientDTO } from "@/types";
 import type { InvoiceService } from "@/services/invoice.service";
 
 type InvoiceRow = Awaited<ReturnType<typeof InvoiceService.getInvoices>>[number];
-const filters = [{ label: "All invoices", value: "ALL" }, { label: "Paid", value: "Paid" }, { label: "Awaiting payment", value: "Sent" }, { label: "Partially paid", value: "PartiallyPaid" }, { label: "Overdue", value: "Overdue" }, { label: "Draft", value: "Draft" }];
-const statusStyles = { Paid: { label: "Paid", variant: "success" }, Issued: { label: "Issued", variant: "indigo" }, Sent: { label: "Sent", variant: "indigo" }, PartiallyPaid: { label: "Partially paid", variant: "warning" }, Overdue: { label: "Overdue", variant: "destructive" }, Draft: { label: "Draft", variant: "secondary" }, Cancelled: { label: "Cancelled", variant: "secondary" }, Superseded: { label: "Superseded", variant: "outline" } } as const;
-function invoiceStatus(invoice: InvoiceRow) { return invoice.computedStatus || invoice.status; }
+const filters = [{ label: "All invoices", value: "ALL" }, { label: "Draft", value: "Draft" }, { label: "Issued", value: "Issued" }, { label: "Partially paid", value: "PartiallyPaid" }, { label: "Paid", value: "Paid" }, { label: "Overdue", value: "Overdue" }, { label: "Cancelled", value: "Cancelled" }];
+const statusStyles = { Paid: { label: "Paid", variant: "success" }, Issued: { label: "Issued", variant: "indigo" }, PartiallyPaid: { label: "Partially paid", variant: "warning" }, Overdue: { label: "Overdue", variant: "destructive" }, Draft: { label: "Draft", variant: "secondary" }, Cancelled: { label: "Cancelled", variant: "secondary" }, Superseded: { label: "Superseded", variant: "outline" } } as const;
+function invoiceStatus(invoice: InvoiceRow) {
+  const status = invoice.computedStatus || invoice.status;
+  return status === "Sent" ? "Issued" : status;
+}
 
 export function InvoicesClient({ initialInvoices, clients = [], contracts = [] }: { initialInvoices: InvoiceRow[]; clients?: ClientDTO[]; contracts?: any[] }) {
   const [invoices, setInvoices] = React.useState(initialInvoices);
@@ -31,7 +34,7 @@ export function InvoicesClient({ initialInvoices, clients = [], contracts = [] }
   const summaries = [
     { label: "Total invoices", value: invoices.length, icon: Receipt, color: "text-slate-500" },
     { label: "Paid", value: counts.Paid || 0, icon: Check, color: "text-emerald-600" },
-    { label: "Awaiting payment", value: (counts.Sent || 0) + (counts.PartiallyPaid || 0), icon: Clock3, color: "text-blue-600" },
+    { label: "Awaiting payment", value: (counts.Issued || 0) + (counts.PartiallyPaid || 0), icon: Clock3, color: "text-blue-600" },
     { label: "Overdue", value: counts.Overdue || 0, icon: AlertCircle, color: "text-rose-500" },
   ];
   return <div className="bf-page">

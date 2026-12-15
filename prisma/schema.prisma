@@ -98,6 +98,7 @@ model Client {
   country     String?    @default("France")
   customerType String?   // Business, Consumer, Public
   purchaseOrderRequired Boolean?
+  billingPreferences Json?
   siren       String?
   billingAddress String?
   vatNumber   String?
@@ -132,6 +133,7 @@ model Contract {
   purchaseOrderRequired Boolean?
   issuerApproval     String?
   recurringInvoiceTerms Json?
+  billingPreferences Json?
   title              String
   contractNumber     String            @unique
   description        String?
@@ -175,6 +177,7 @@ model RecurringBilling {
   nextInvoiceDate DateTime
   lastInvoiceDate DateTime?
   active          Boolean   @default(true)
+  automaticDrafts Boolean   @default(false)
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
@@ -377,6 +380,7 @@ model CompanySettings {
   defaultPaymentTerms Int      @default(30)
   invoicePrefix       String   @default("INV")
   invoiceNotes        String?  @default("Thank you for your business. Payment is due within 30 days.")
+  billingPreferences  Json?
   updatedAt           DateTime @updatedAt
 
   @@index([defaultIssuerId])
@@ -409,6 +413,8 @@ model InvoiceIssuer {
   businessSize    String?
   earlyDiscount   String?
   latePenaltyRate Float?
+  billingPreferences Json?
+  isArchived      Boolean  @default(false)
   sequencePrefix  String   @unique
   sequenceNumber  Int      @default(0)
   lastIssueDate   DateTime?

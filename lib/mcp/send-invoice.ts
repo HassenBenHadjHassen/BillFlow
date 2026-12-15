@@ -1,6 +1,7 @@
 import db from "@/lib/db";
 import { MAX_FILE_SIZE, StorageService } from "@/services/storage.service";
 import { getInvoiceMailer } from "@/services/invoice-mail.service";
+import { invoiceMessage } from "@/services/invoice-notification.service";
 import { createHash } from "node:crypto";
 import { BillFlowActionError, operationId, operationResult, requestHash } from "./mutations";
 
@@ -38,7 +39,9 @@ export async function sendInvoice(invoiceId: string, recipientEmail: string) {
     if (pdf.byteLength > MAX_FILE_SIZE || createHash("sha256").update(pdf).digest("hex") !== invoice.pdfSha256) {
       throw new BillFlowActionError("The stored file differs from the original invoice PDF.");
     }
-    return { invoice, pdf, senderName: snapshot.pdf.company.legalName };
+    const senderName = snapshot.pdf.company.legalName;
+    const message = await invoiceMessage({ ...invoice, senderName }, "invoice", tx);
+    return { invoice, pdf, senderName, message };
   }, { timeout: 15_000 }).catch(async (error: unknown) => {
     const saved = await db.mcpOperation.findUnique({ where: { id } });
     if (saved) return { delivery: operationResult<Delivery>(saved, hash) };
@@ -46,10 +49,9 @@ export async function sendInvoice(invoiceId: string, recipientEmail: string) {
   });
   if ("delivery" in details) return details.delivery;
 
-  const { invoice, pdf, senderName } = details;
+  const { invoice, pdf, senderName, message } = details;
   try {
-    await mail({ number: invoice.invoiceNumber, recipient, senderName, total: invoice.total,
-      currency: invoice.currency, pdf, messageKey: id.split(":")[1] });
+    await mail({ number: invoice.invoiceNumber, recipient, senderName, ...message, pdf, messageKey: id.split(":")[1] });
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error ? error.code : null;
     if (code === "EAUTH" || code === "EENVELOPE") {

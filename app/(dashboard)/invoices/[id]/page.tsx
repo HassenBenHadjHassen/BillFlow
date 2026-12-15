@@ -9,6 +9,7 @@ import { InvoiceCorrectionService } from "@/services/invoice-correction.service"
 import type { InvoicePdfData } from "@/services/pdf.service";
 import { getInstallmentPlan } from "@/services/contract-billing.service";
 import { dateKey } from "@/lib/invoice-compliance";
+import { previewInvoiceReminder } from "@/services/invoice-notification.service";
 
 export const dynamic = "force-dynamic";
 
@@ -27,9 +28,9 @@ export default async function InvoiceDetailPage({
 
   const draft = invoice.status === "Draft" && !invoice.issuedAt && !invoice.isArchived && !invoice.payments.length;
   const canCorrect = !invoice.isArchived && !["Draft", "Cancelled", "Superseded"].includes(invoice.status) && invoice.kind !== "CreditNote";
-  const [availableContracts, issuers, findings, history, candidates, request, plan] = await Promise.all([
+  const [availableContracts, issuers, findings, history, candidates, request, plan, reminder] = await Promise.all([
     draft ? ContractService.getContracts(invoice.clientId) : [],
-    draft ? db.invoiceIssuer.findMany({ select: { id: true, legalName: true }, orderBy: { legalName: "asc" } }) : [],
+    draft ? db.invoiceIssuer.findMany({ where: { isArchived: false }, select: { id: true, legalName: true }, orderBy: { legalName: "asc" } }) : [],
     draft ? InvoiceService.draftFindings(id) : [],
     draft ? [] : InvoiceCorrectionService.history(id),
     canCorrect ? db.invoice.findMany({
@@ -39,6 +40,7 @@ export default async function InvoiceDetailPage({
     db.contractPaymentRequest.findUnique({ where: { invoiceId: id } }),
     draft && invoice.contractId && invoice.installmentSlot && invoice.billingPeriodStart
       ? getInstallmentPlan(invoice.contractId, dateKey(invoice.billingPeriodStart)).catch(() => null) : null,
+    draft ? null : previewInvoiceReminder(id),
   ]);
   const slot = plan?.installments.find(({ slot }) => slot === invoice.installmentSlot);
   const installment = slot && plan ? { date: slot.date, remaining: slot.remaining, paymentTerms: plan.paymentTerms,
@@ -48,9 +50,16 @@ export default async function InvoiceDetailPage({
   const snapshot = invoice.legalSnapshot ? (JSON.parse(invoice.legalSnapshot) as { pdf?: InvoicePdfData }).pdf : null;
   const view = snapshot ? { ...invoice, client: { ...invoice.client, ...snapshot.client } } : invoice;
   return <div className="bf-page">
-    <InvoiceDetailClient invoice={view} availableContracts={availableContracts} />
-    {draft && <DraftCompliancePanel key={invoice.updatedAt.toISOString()} invoice={invoice} issuers={issuers} findings={findings} installment={installment} />}
+    <InvoiceDetailClient invoice={view} availableContracts={availableContracts} review={draft &&
+      <DraftCompliancePanel key={invoice.updatedAt.toISOString()} invoice={invoice} issuers={issuers} findings={findings} installment={installment} />} />
     {requestInfo && <PaymentRequestPanel request={requestInfo} active={draft} />}
+    {reminder && <details className="bf-card p-5">
+      <summary className="cursor-pointer font-semibold">{reminder.eligible ? "Payment reminder due" : "Preview payment reminder"}</summary>
+      <div className="space-y-2 pt-3 text-sm">
+        <p>{reminder.recipient}</p><p className="font-medium">{reminder.subject}</p>
+        <p className="whitespace-pre-wrap">{reminder.text}</p>
+      </div>
+    </details>}
     {(canCorrect || history.length > 0) && <InvoiceCorrectionPanel invoiceId={id} drafts={candidates} history={history} canCorrect={canCorrect} />}
   </div>;
 }

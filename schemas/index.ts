@@ -74,6 +74,23 @@ export const ContractSchema = z.object({
 });
 export type ContractInput = z.infer<typeof ContractSchema>;
 
+export const DocumentClassification = z.object({
+  type: z.enum(["Contract", "SignedContract", "Invoice", "Receipt", "Quote", "TaxDocument", "Identification", "Other"]).optional(),
+  clientId: z.string().min(1).max(120).nullable().optional(),
+  contractId: z.string().min(1).max(120).nullable().optional(),
+  invoiceId: z.string().min(1).max(120).nullable().optional(),
+  paymentId: z.string().min(1).max(120).nullable().optional(),
+}).strict();
+
+export const RecurringScheduleFields = z.object({
+  contractId: z.string().min(1).max(120),
+  frequency: z.enum(["Monthly", "Quarterly", "Yearly"]),
+  nextInvoiceDate: z.string().date(),
+  amount: z.number().finite().positive().max(999_999_999),
+  active: z.boolean(),
+  automaticDrafts: z.boolean(),
+}).strict();
+
 export const RenewContractSchema = z.object({
   contractId: z.string().min(1, "Existing contract ID is required"),
   title: z.string().min(2, "Contract title is required"),
@@ -271,6 +288,7 @@ export const IssuerFields = z.object({
   bankName: legalText,
   iban: legalText,
   bic: legalText,
+  logo: CompanySettingsSchema.shape.logo,
   defaultVatTreatment: z.enum(VAT_TREATMENTS).optional().nullable(),
   defaultCurrency: z.string().regex(/^[A-Z]{3}$/).optional().nullable(),
   paymentMethod: z.enum(INVOICE_PAYMENT_METHODS).optional().nullable(),

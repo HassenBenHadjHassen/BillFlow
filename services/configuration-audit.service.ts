@@ -2,10 +2,10 @@ import type { Prisma } from "@prisma/client";
 
 export type ConfigurationActor = { id: string; source: "mcp" | "dashboard" };
 export type ConfigurationFields = Record<string, unknown>;
-const privateFields = new Set(["iban", "bic", "bankName", "email", "phone", "address", "billingAddress", "contactName", "notes"]);
+const privateFields = new Set(["iban", "bic", "bankName", "email", "phone", "address", "billingAddress", "contactName", "notes", "logo", "billingPreferences"]);
 
 export function changedConfigurationFields(before: ConfigurationFields, after: ConfigurationFields) {
-  return Object.keys(after).filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
+  return Object.keys(after).filter((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(after[key] ?? null));
 }
 
 export function describeConfigurationChanges(before: ConfigurationFields, after: ConfigurationFields, showBankSuffix = false) {

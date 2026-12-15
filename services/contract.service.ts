@@ -163,7 +163,8 @@ export class ContractService {
 
   static async createContract(
     data: ContractInput,
-    file?: { buffer: Buffer; fileName: string; mimeType: string } | null
+    file?: { buffer: Buffer; fileName: string; mimeType: string } | null,
+    transaction?: Prisma.TransactionClient,
   ) {
     if (data.recurringInvoiceTerms) throw new Error("Choose the saved contract’s reviewed invoice terms to configure installments.");
     const startDate = new Date(data.startDate);
@@ -189,7 +190,15 @@ export class ContractService {
       fileSize = uploaded.fileSize;
     }
 
-    return db.$transaction(async (tx) => {
+    const create = async (tx: Prisma.TransactionClient) => {
+      if (!await tx.client.findFirst({ where: { id: data.clientId, isArchived: false }, select: { id: true } })) {
+        throw new Error("Choose an active client.");
+      }
+      if (data.issuerId && !await tx.invoiceIssuer.findFirst({ where: { id: data.issuerId, isArchived: false }, select: { id: true } })) {
+        throw new Error("Choose an active legal issuer.");
+      }
+      if (![startDate, endDate, renewalDate, signedDate].every((date) => !date || Number.isFinite(date.getTime())) ||
+          (endDate && endDate < startDate)) throw new Error("Choose valid contract dates in order.");
       const contract = await tx.contract.create({
         data: {
           clientId: data.clientId,
@@ -259,7 +268,13 @@ export class ContractService {
         invoices: [],
         expiration,
       };
-    });
+    };
+    try {
+      return transaction ? await create(transaction) : await db.$transaction(create);
+    } catch (error) {
+      if (storagePath) await StorageService.deleteFile(storagePath);
+      throw error;
+    }
   }
 
   static async attachContractDocument(

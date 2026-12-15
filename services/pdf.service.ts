@@ -4,7 +4,7 @@ import { formatCurrency, roundMoney } from "@/lib/financial";
 import { dateKey } from "@/lib/invoice-compliance";
 import {
   getInvoiceLogo, getInvoiceVatNotice, invoiceBankDetails, invoiceBillingDetails,
-  invoiceFooter, invoiceLabels, invoicePaper, invoicePartyBlock, type InvoiceCompany, type InvoiceParty,
+  invoiceAccent, invoiceFooter, invoiceLabels, invoicePaper, invoicePartyBlock, type InvoiceCompany, type InvoiceParty,
 } from "@/lib/invoice";
 import { StorageService } from "./storage.service";
 
@@ -57,11 +57,10 @@ function pdfColor(hex: string) {
   return rgb((value >> 16) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255);
 }
 
-const { ink, text, muted, accent, surface, border, divider } = {
+const { ink, text, muted, surface, border, divider } = {
   ink: pdfColor(invoicePaper.ink),
   text: pdfColor(invoicePaper.text),
   muted: pdfColor(invoicePaper.muted),
-  accent: pdfColor(invoicePaper.accent),
   surface: pdfColor(invoicePaper.surface),
   border: pdfColor(invoicePaper.border),
   divider: pdfColor(invoicePaper.divider),
@@ -109,6 +108,7 @@ function wrap(text: string, font: PDFFont, size: number, width: number): string[
 export class PdfService {
   static async generateInvoicePdf(data: InvoicePdfData, kind: "invoice" | "quote" | "paymentRequest" = "invoice"): Promise<Uint8Array> {
     const { invoice, company, client, contract } = data;
+    const accent = pdfColor(invoiceAccent(company.pdfTheme));
     const doc = await PDFDocument.create();
     const isQuote = kind === "quote";
     const request = kind === "paymentRequest";

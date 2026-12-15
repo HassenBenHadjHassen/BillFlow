@@ -3,6 +3,26 @@
 import { requireAuth } from "@/lib/auth";
 import { DocumentService } from "@/services/document.service";
 import { revalidatePath } from "next/cache";
+import db from "@/lib/db";
+import { DocumentClassification } from "@/schemas";
+import { auditConfiguration } from "@/services/configuration-audit.service";
+
+export async function classifyDocumentAction(id: string, changes: unknown) {
+  const user = await requireAuth();
+  try {
+    const patch = DocumentClassification.parse(changes);
+    await db.$transaction(async (tx) => {
+      const { previous, saved } = await DocumentService.classify(id, patch, tx);
+      const { type, clientId, contractId, invoiceId, paymentId } = saved;
+      await auditConfiguration(tx, { id: user.id, source: "dashboard" }, "classify_document", id, previous,
+        { type, clientId, contractId, invoiceId, paymentId });
+    });
+    for (const route of ["/documents", "/clients", "/contracts", "/invoices", "/payments"]) revalidatePath(route, "layout");
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Could not update the document." };
+  }
+}
 
 export async function uploadDocumentAction(formData: FormData) {
   await requireAuth();

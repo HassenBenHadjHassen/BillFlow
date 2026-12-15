@@ -40,6 +40,7 @@ export interface InvoiceParty {
 
 export type InvoiceCompany = InvoiceParty & {
   logo?: string | null;
+  pdfTheme?: string | null;
   bankName?: string | null;
   iban?: string | null;
   bic?: string | null;
@@ -55,6 +56,14 @@ export const invoicePaper = {
   border: "#dce4ef",
   divider: "#cbd5e1",
 };
+
+export const invoiceThemes = ["Blue", "Slate", "Green"] as const;
+
+export function invoiceAccent(theme?: string | null) {
+  if (theme === "Slate") return "#334155";
+  if (theme === "Green") return "#166534";
+  return invoicePaper.accent;
+}
 
 export const invoiceLabels = {
   issuer: "Émetteur",

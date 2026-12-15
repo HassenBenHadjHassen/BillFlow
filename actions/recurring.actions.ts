@@ -3,6 +3,21 @@
 import { requireAuth } from "@/lib/auth";
 import { RecurringBillingService } from "@/services/recurring.service";
 import { revalidatePath } from "next/cache";
+import db from "@/lib/db";
+import { RecurringScheduleFields } from "@/schemas";
+
+export async function saveRecurringScheduleAction(input: unknown) {
+  const user = await requireAuth();
+  try {
+    const schedule = RecurringScheduleFields.parse(input);
+    await db.$transaction((tx) => RecurringBillingService.configure(tx, schedule, { id: user.id, source: "dashboard" }));
+    revalidatePath("/recurring");
+    revalidatePath(`/contracts/${schedule.contractId}`);
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Could not save this schedule." };
+  }
+}
 
 export async function generateRecurringInvoiceAction(recurringId: string, force: boolean = false) {
   await requireAuth();

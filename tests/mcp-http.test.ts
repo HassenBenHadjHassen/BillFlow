@@ -139,6 +139,42 @@ it("previews and audits configuration changes, applies defaults, and preserves i
     address: "2 rue du test", city: "Paris", postalCode: "75002", country: "France" } });
   const contract = await db.contract.create({ data: { clientId: client.id, contractNumber: `CFG-${suffix}`, title: "Support agreement",
     amount: 500, startDate: new Date("2026-12-01") } });
+  const schema = await call("get_configuration_schema", { action: "set_billing_preferences" });
+  expect(schema).toMatchObject({ inheritance: ["invoice", "contract", "client", "issuer", "application"],
+    permissions: { mutations: MCP_WRITE_SCOPE, ownerConfirmation: true } });
+  expect(schema.schema.properties.scope.anyOf).toHaveLength(4);
+  const proposals = [
+    { action: "update_application_settings", changes: { defaultPaymentTerms: 21, defaultCurrency: "USD" } },
+    { action: "set_billing_preferences", scope: { level: "client", id: client.id, changes: { paymentTerms: 12, currency: "GBP" } } },
+    { action: "set_billing_preferences", scope: { level: "issuer", id: issuerId, changes: { pdfTheme: "Green", paymentTerms: 9 } } },
+    { action: "update_client", clientId: client.id, changes: { contactName: "Fixture Billing Contact" }, evidence },
+  ];
+  const batch = await call("preview_configuration_changes", { proposals });
+  expect(batch.changes).toHaveLength(4);
+  expect((await call("get_application_settings")).settings.defaultCurrency).toBe("EUR");
+  const bulkWrite = { proposals, previewToken: batch.previewToken, confirmed: true, requestId: request("bulk") };
+  await call("apply_configuration_changes", { ...bulkWrite, confirmed: false }, /confirmed|true/i);
+  await call("apply_configuration_changes", { ...bulkWrite, proposals: [...proposals].reverse() }, /review a new preview/i);
+  const applied = await call("apply_configuration_changes", bulkWrite);
+  expect(applied.changes).toHaveLength(4);
+  expect(await call("apply_configuration_changes", bulkWrite)).toEqual(applied);
+  expect((await call("get_effective_configuration", { clientId: client.id })).values).toMatchObject({
+    paymentTerms: { value: 12, source: "client" }, currency: { value: "GBP", source: "client" }, pdfTheme: { value: "Green", source: "issuer" },
+  });
+  expect((await call("get_application_settings")).settings).toMatchObject({ defaultCurrency: "USD", defaultPaymentTerms: 21 });
+  const history = await call("get_configuration_history", { entityId: client.id });
+  expect(history.history.filter(({ operation }: { operation: string }) => operation === "set_billing_preferences")).toHaveLength(1);
+  const alternate = await db.invoiceIssuer.create({ data: { legalName: "Unassigned fixture", legalForm: "EI",
+    companyName: "Unassigned fixture", country: "France", sequencePrefix: `ALT-${suffix.toUpperCase()}` } });
+  const dependent = [
+    { action: "set_billing_preferences", scope: { level: "client", id: client.id, changes: { issuerId: alternate.id } } },
+    { action: "archive_invoice_issuer", issuerId: alternate.id, evidence },
+  ];
+  const dependentPreview = await call("preview_configuration_changes", { proposals: dependent });
+  await call("apply_configuration_changes", { proposals: dependent, previewToken: dependentPreview.previewToken, confirmed: true,
+    requestId: request("rolled-back") }, /resolve the issuer/i);
+  expect((await call("get_client", { clientId: client.id })).client.billingPreferences).toEqual({ paymentTerms: 12, currency: "GBP" });
+  expect(await db.invoiceIssuer.findUniqueOrThrow({ where: { id: alternate.id } })).toMatchObject({ isArchived: false });
   await approve("update_client", { clientId: client.id, changes: { customerType: "Business", purchaseOrderRequired: true,
     phone: "06 15 56 15 21" }, evidence });
   expect((await call("get_client", { clientId: client.id })).client).toMatchObject({ email: client.email,
@@ -194,6 +230,14 @@ it("previews and audits configuration changes, applies defaults, and preserves i
   ]));
   expect(JSON.stringify(audit)).not.toContain(profile.iban);
   expect(JSON.stringify(audit)).not.toContain("NEWBICXX");
+  const standalone = await call("create_invoice", { clientId: client.id, issueDate: "2026-12-15",
+    items: [{ description: "Independent consulting", quantity: 1, unitPrice: 70 }],
+    requestId: request("standalone"), confirmed: true });
+  const review = await call("preview_invoice", { invoiceId: standalone.id });
+  expect(review).toMatchObject({ dueDate: "2026-12-27", total: 70, currency: "GBP", pdfUrl: expect.any(String) });
+  expect(review.findings).toEqual(expect.arrayContaining([expect.objectContaining({ code: "service_date" })]));
+  await approve("reset_configuration_defaults", { fields: ["defaultPaymentTerms", "defaultCurrency"] });
+  expect((await call("get_application_settings")).settings).toMatchObject({ defaultPaymentTerms: 30, defaultCurrency: "EUR" });
 });
 
 it("advertises OAuth discovery without exposing MCP tools and enforces owner consent", async () => {
@@ -251,25 +295,31 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
   expect(result.tools.map((tool: { name: string }) => tool.name)).toEqual([
     "search", "fetch", "billflow_collections", "list_clients", "get_financial_summary", "check_invoice_compliance", "list_contract_installments",
     "list_invoice_issuers", "get_invoice_audit", "preview_invoice_correction", "get_invoice_correction_history",
+    "get_application_settings", "get_configuration_schema", "get_effective_configuration", "get_configuration_history", "preview_configuration_changes",
     "get_invoice_issuer", "get_client", "get_contract_invoice_terms", "list_payment_rate_periods", "preview_numbering_cutover", "check_configuration_readiness",
-    "create_client", "create_invoice", "update_invoice", "regenerate_draft_invoice_pdf", "issue_invoice",
+    "preview_invoice", "get_payment_request", "list_recurring_draft_schedules", "preview_invoice_reminder",
+    "configure_recurring_draft_schedule", "prepare_recurring_draft", "classify_document",
+    "create_contract", "update_contract", "create_client", "create_invoice", "update_invoice", "apply_invoice_correction", "regenerate_draft_invoice_pdf", "issue_invoice",
     "create_replacement_invoice", "create_credit_note", "create_quote", "prepare_installment_invoice", "create_contract_payment_request",
     "record_contract_advance", "review_historical_installment", "record_payment", "send_invoice", "upload_document",
-    "create_invoice_issuer", "update_invoice_issuer", "update_client", "update_contract_invoice_terms",
+    "apply_configuration_changes", "create_invoice_issuer", "update_invoice_issuer", "update_client", "update_contract_invoice_terms",
     "create_payment_rate_period", "update_payment_rate_period", "approve_numbering_cutover",
+    "update_application_settings", "reset_configuration_defaults", "set_billing_preferences", "archive_invoice_issuer",
   ]);
   expect(result.tools[0]._meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE] }]);
   const configurationWrites = new Set([
+    "apply_configuration_changes", "update_application_settings", "reset_configuration_defaults", "set_billing_preferences", "archive_invoice_issuer",
     "create_invoice_issuer", "update_invoice_issuer", "update_client", "update_contract_invoice_terms",
     "create_payment_rate_period", "update_payment_rate_period", "approve_numbering_cutover",
   ]);
   const confirmations = new Set([
+    "configure_recurring_draft_schedule", "prepare_recurring_draft", "classify_document", "create_contract", "update_contract", "apply_invoice_correction",
     "create_client", "create_invoice", "update_invoice", "regenerate_draft_invoice_pdf", "issue_invoice",
     "prepare_installment_invoice", "create_contract_payment_request", "record_contract_advance", "review_historical_installment",
     "create_replacement_invoice", "create_credit_note", "send_invoice", ...configurationWrites,
   ]);
   const writes = result.tools.filter((tool: { annotations: { readOnlyHint: boolean } }) => !tool.annotations.readOnlyHint);
-  expect(writes).toHaveLength(22);
+  expect(writes).toHaveLength(33);
   for (const { name, inputSchema, _meta } of writes) {
     expect(_meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE, MCP_WRITE_SCOPE] }]);
     expect(inputSchema.additionalProperties, name).toBe(false);
@@ -306,6 +356,11 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
     requestId: "readonly-config", confirmed: true, previewToken: `1800000000000.${"0".repeat(64)}`,
   } }));
   expect((await configDenied.json()).result._meta["mcp/www_authenticate"][0]).toContain("insufficient_scope");
+  const bulkDenied = await mcp(rpc("tools/call", issued.access_token, { name: "apply_configuration_changes", arguments: {
+    proposals: [{ action: "reset_configuration_defaults", fields: ["defaultCurrency"] }],
+    requestId: "readonly-bulk", confirmed: true, previewToken: `1800000000000.${"0".repeat(64)}`,
+  } }));
+  expect((await bulkDenied.json()).result._meta["mcp/www_authenticate"][0]).toContain("insufficient_scope");
 
   const refresh = { grant_type: "refresh_token", refresh_token: issued.refresh_token, resource };
   const credentials = { Authorization: `Basic ${Buffer.from(`${MCP_CLIENT_ID}:${secret}`).toString("base64")}` };

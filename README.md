@@ -128,7 +128,7 @@ The BillFlow MCP server can read client records, contracts, invoices, quotes, an
 
 ### Connect directly to a VPS
 
-1. Install dependencies from `package-lock.json` and use Node.js 22.13 or newer. Follow the [invoice compliance rollout guide](docs/invoice-compliance.md) before upgrading an existing database or restarting the production app.
+1. Install dependencies from `package-lock.json` and use Node.js 22.13 or newer. Follow the [invoice compliance rollout guide](docs/invoice-compliance.md) and the [billing preferences migration](docs/billflow-simplification.md#migration-and-operation) before upgrading an existing database or restarting the production app.
 2. Set `BILLFLOW_MCP_BASE_URL` to the HTTPS origin, such as `https://billing.example.com`, and `BILLFLOW_MCP_OWNER_EMAIL` to the existing BillFlow sign-in email that can approve ChatGPT. Set `BILLFLOW_MCP_CLIENT_SECRET` to the output of the following command and keep that value private. Use a unique `BETTER_AUTH_SECRET` for BillFlow sessions. The `/mcp` route is disabled until those settings are valid.
 
    ```sh

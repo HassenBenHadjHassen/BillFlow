@@ -8,7 +8,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { DocumentUploadDialog } from "@/components/documents/document-upload-dialog";
-import { deleteDocumentAction } from "@/actions/document.actions";
+import { classifyDocumentAction, deleteDocumentAction } from "@/actions/document.actions";
+import { Dialog, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { useToast } from "@/components/ui/toast";
 import { format } from "date-fns";
 import { ClientDTO } from "@/types";
@@ -16,15 +17,37 @@ import { ClientDTO } from "@/types";
 export function DocumentsClient({
   documents,
   clients,
+  contracts,
+  invoices,
 }: {
   documents: any[];
   clients: ClientDTO[];
+  contracts: { id: string; clientId: string; title: string; contractNumber: string }[];
+  invoices: { id: string; clientId: string; contractId: string | null; invoiceNumber: string }[];
 }) {
   const router = useRouter();
   const { toast } = useToast();
   const [search, setSearch] = React.useState("");
   const [typeFilter, setTypeFilter] = React.useState("ALL");
   const [uploadDialogOpen, setUploadDialogOpen] = React.useState(false);
+  const [classification, setClassification] = React.useState<{ id: string; type: string; clientId: string; contractId: string; invoiceId: string } | null>(null);
+  const [savingClassification, setSavingClassification] = React.useState(false);
+
+  async function saveClassification(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!classification) return;
+    const { id, type, clientId, contractId, invoiceId } = classification;
+    setSavingClassification(true);
+    try {
+      const result = await classifyDocumentAction(id, { type, clientId: clientId || null, contractId: contractId || null, invoiceId: invoiceId || null });
+      if (result.success) {
+        setClassification(null);
+        router.refresh();
+      } else {
+        toast({ title: "Could not save document", description: result.error, type: "error" });
+      }
+    } finally { setSavingClassification(false); }
+  }
 
   const filtered = documents.filter((doc) => {
     const q = search.toLowerCase();
@@ -191,6 +214,10 @@ export function DocumentsClient({
               </CardContent>
 
               <div className="px-5 py-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/50 rounded-b-xl">
+                {doc.type !== "Invoice" && !doc.paymentId && (!doc.invoice || (doc.invoice.status === "Draft" && !doc.invoice.issuedAt)) &&
+                  <button type="button" className="bf-link" onClick={() => setClassification({
+                    id: doc.id, type: doc.type, clientId: doc.clientId ?? "", contractId: doc.contractId ?? "", invoiceId: doc.invoiceId ?? "",
+                  })}>Edit details</button>}
                 <button
                   onClick={() => handleDelete(doc.id, doc.name)}
                   className="p-1 rounded text-slate-400 hover:text-rose-600 transition-colors"
@@ -219,6 +246,33 @@ export function DocumentsClient({
         onOpenChange={setUploadDialogOpen}
         clients={clients}
       />
+      {classification && <Dialog open={true} onOpenChange={(open) => { if (!open) setClassification(null); }}>
+        <DialogHeader><DialogTitle>Document details</DialogTitle></DialogHeader>
+        <form className="space-y-4" onSubmit={saveClassification}>
+          <label className="bf-field">Category<select className="bf-select" value={classification.type}
+            onChange={(event) => setClassification({ ...classification, type: event.target.value })}>
+            {["Contract", "SignedContract", "Receipt", "Quote", "TaxDocument", "Identification", "Other"].map((type) => <option key={type}>{type}</option>)}
+          </select></label>
+          <label className="bf-field">Client<select className="bf-select" value={classification.clientId}
+            onChange={(event) => setClassification({ ...classification, clientId: event.target.value, contractId: "", invoiceId: "" })}>
+            <option value="">No client</option>{clients.map(({ id, companyName }) => <option key={id} value={id}>{companyName}</option>)}
+          </select></label>
+          <label className="bf-field">Contract<select className="bf-select" value={classification.contractId}
+            onChange={(event) => setClassification({ ...classification, contractId: event.target.value, invoiceId: "" })}>
+            <option value="">No contract</option>
+            {contracts.filter(({ clientId }) => clientId === classification.clientId).map(({ id, title, contractNumber }) =>
+              <option key={id} value={id}>{contractNumber} · {title}</option>)}
+          </select></label>
+          <label className="bf-field">Invoice<select className="bf-select" value={classification.invoiceId}
+            onChange={(event) => setClassification({ ...classification, invoiceId: event.target.value })}>
+            <option value="">No invoice</option>
+            {invoices.filter(({ clientId, contractId }) => clientId === classification.clientId &&
+              (!classification.contractId || classification.contractId === contractId)).map(({ id, invoiceNumber }) =>
+              <option key={id} value={id}>{invoiceNumber}</option>)}
+          </select></label>
+          <DialogFooter><Button type="submit" isLoading={savingClassification}>Save details</Button></DialogFooter>
+        </form>
+      </Dialog>}
     </div>
   );
 }
