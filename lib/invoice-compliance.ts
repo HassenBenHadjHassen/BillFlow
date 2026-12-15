@@ -75,7 +75,80 @@ export type ComplianceInvoice = {
 };
 
 export type PenaltyPeriod = { startsOn: Date | string; ecbRate: number; legalRate: number; sourceUrl: string };
-export type ComplianceFinding = { code: string; message: string; severity: "Error" | "Warning" | "Review" | "Unavailable" };
+export type ComplianceFinding = {
+  code: string;
+  message: string;
+  severity: "Error" | "Warning" | "Review" | "Unavailable";
+  requirement?: "French law" | "Contract" | "BillFlow safeguard" | "Business preference";
+  fields?: string[];
+  mcpTools?: string[];
+  values?: Record<string, string | number | null>;
+};
+
+const draftFields: Record<string, string[]> = {
+  issue_date: ["issueDate"], due_date: ["dueDate"], service_date: ["serviceDate", "items.performanceDate"],
+  future_service: ["serviceDate", "advancePaymentDate", "items.performanceDate"], service_period: ["billingPeriodStart", "billingPeriodEnd"],
+  purchase_order: ["purchaseOrder"], operation_type: ["operationType"], line_items: ["items"], line_vat_rate: ["items.taxRate"],
+  vat_treatment: ["vatTreatment"], line_vat_treatment: ["vatTreatment", "items.taxRate"], exemption_basis: ["vatNotice"],
+  early_discount: ["earlyDiscount"], payment_method: ["paymentMethod"], totals: ["items"], vat_currency: ["currency", "taxAmount"],
+  service_approval: ["serviceApprovalEvidence"], supplementary_evidence: ["items.performanceDate", "items.approvalEvidence"],
+  installment_schedule: ["installmentSlot", "billingPeriodStart", "billingPeriodEnd", "currency", "items.billingCategory"],
+  installment_approval: ["installmentTreatment", "installmentEvidence"], installment_partial: ["installmentTreatment", "items"],
+  installment_deviation: ["items"], contract_due_date: ["dueDate"], unclassified_charge: ["items.billingCategory"],
+  advance_mode: ["billingMode", "advancePaymentDate"], advance_installment: ["installmentSlot"], advance_deduction: ["advanceInvoiceId"],
+  advance_installment_date: ["issueDate", "installmentSlot"], billing_mode: ["billingMode"],
+};
+
+const legalFindings = new Set([
+  "issue_date", "due_date", "service_date", "future_service", "purchase_order", "client_identity", "client_address", "client_siren",
+  "issuer_identity", "issuer_address", "issuer_siren", "issuer_vat_id", "company_registration", "line_items", "vat_treatment",
+  "line_vat_rate", "line_vat_treatment", "reverse_charge_ids", "exemption_basis", "early_discount", "penalty_conflict",
+  "penalty_period", "public_customer", "consumer_goods", "electronic_invoice", "operation_type", "vat_currency",
+  "sequence_date", "sequence_number",
+]);
+const contractFindings = new Set([
+  "contract_issuer", "contract_issuer_unknown", "contract_penalty_review", "contract_penalty_conflict", "service_approval",
+  "installment_schedule", "installment_approval", "advance_eligibility", "advance_installment_date", "additional_charge_terms",
+  "supplementary_evidence", "contract_due_date",
+]);
+
+export function explainIssuanceFinding(finding: ComplianceFinding): ComplianceFinding {
+  const { code, severity } = finding;
+  const requirement = legalFindings.has(code) ? "French law" : contractFindings.has(code) ? "Contract"
+    : severity === "Warning" ? "Business preference" : "BillFlow safeguard";
+  let fields = draftFields[code];
+  let mcpTools = fields ? ["update_invoice"] : [];
+  if (code.startsWith("client_")) {
+    const field = code.slice(7);
+    fields = [`client.${field === "type" ? "customerType" : field === "identity" ? "companyName" : field}`];
+    mcpTools = ["update_client"];
+  } else if (code.startsWith("issuer_") || code === "company_registration") {
+    fields = code === "issuer_unknown" || code === "issuer_archived" ? ["issuerId"] : [`issuer.${code.slice(7)}`];
+    if (code === "company_registration") fields = ["issuer.registration", "issuer.shareCapital"];
+    mcpTools = ["update_invoice", "update_invoice_issuer"];
+  } else if (code.startsWith("sequence_")) {
+    fields = ["issuer.sequencePrefix", "issuer.sequenceNumber", "issuer.lastIssueDate"];
+    mcpTools = ["get_invoice_issuer", "preview_numbering_cutover", "update_invoice"];
+  } else if (code === "penalty_period") {
+    fields = ["issueDate", "penaltyPeriod"];
+    mcpTools = ["list_payment_rate_periods", "create_payment_rate_period"];
+  } else if (code.startsWith("contract_") || code === "additional_charge_terms" || code === "advance_eligibility" || code === "penalty_conflict") {
+    fields ??= ["contractId", "contract.invoiceTerms"];
+    mcpTools = ["get_contract_invoice_terms", "update_contract_invoice_terms", ...mcpTools];
+  } else if (["advance_receipt", "advance_reconciliation", "advance_partial_receipt"].includes(code)) {
+    fields = ["advancePaymentDate", "advanceInvoiceId", "paymentRequest.receipts"];
+    mcpTools = ["get_contract_payment_request", "record_contract_advance", "cancel_contract_payment_request", "update_invoice"];
+  } else if (code === "historical_installment_review" || code === "duplicate_installment") {
+    fields = ["installmentSlot", "billingPeriodStart"];
+    mcpTools = ["list_contract_installments", ...(code === "historical_installment_review" ? ["review_historical_installment"] : ["update_invoice"])];
+  } else if (["public_customer", "electronic_invoice", "consumer_goods"].includes(code)) {
+    fields = ["client.customerType", "issuer.businessSize", "operationType"];
+  } else if (code === "reverse_charge_ids") {
+    fields = ["client.vatNumber", "issuer.vatNumber"];
+    mcpTools = ["update_client", "update_invoice_issuer"];
+  }
+  return { ...finding, requirement, fields: fields ?? [], mcpTools };
+}
 
 export const verifiedPenaltyPeriods: PenaltyPeriod[] = [
   { startsOn: "2026-07-01", ecbRate: 2.4, legalRate: 2.75, sourceUrl: PAYMENT_SOURCE },
@@ -230,11 +303,10 @@ export function validateInvoice(input: {
   if (input.checkLegacyServiceDates !== false && ((!service && !advance && !(start && end)) || Boolean(start) !== Boolean(end) || (start && end < start))) {
     add("service_date", "Enter the actual service date, a complete service period, or the date the advance was received.");
   }
-  if (input.checkLegacyServiceDates !== false && actualIssueDate && (service > actualIssueDate || advance > actualIssueDate || (!advance && end > actualIssueDate))) {
+  if (input.checkLegacyServiceDates !== false && actualIssueDate && (service > actualIssueDate || advance > actualIssueDate || (!advance && !service && end > actualIssueDate))) {
     add("future_service", "Confirm the service period has ended or the advance has been received before issuance.");
   }
-  if (invoice.purchaseOrderRequired == null && !invoice.purchaseOrder?.trim()) add("purchase_order_applicability", "Confirm whether the customer issued a purchase order.");
-  if (invoice.purchaseOrderRequired && !invoice.purchaseOrder?.trim()) add("purchase_order", "Enter the customer's purchase order number.");
+  if (invoice.purchaseOrderRequired && !invoice.purchaseOrder?.trim()) add("purchase_order", "Enter the purchase order number. The invoice must show the number when the customer issued an order.");
   if (!client.companyName.trim()) add("client_identity", "Enter the client’s full billing name.");
   if (!["Business", "Consumer", "Public"].includes(client.customerType ?? "")) add("client_type", "Confirm whether the client is a business, a consumer, or a public body.");
   if (client.customerType === "Public") add("public_customer", "Review the public-sector invoicing channel and purchase references before issuance.", "Review");
@@ -283,7 +355,7 @@ export function validateInvoice(input: {
   if (issuer && isFrench(issuer.country) && client.customerType === "Business") {
     const terms = frenchPaymentConditions(invoice, issuer, penalty);
     if (!terms.earlyDiscount) add("early_discount", "Enter the early-payment terms. Use « néant » when no discount is offered.");
-    if (!invoice.paymentMethod && !issuer.paymentMethod) add("payment_method", "Confirm the payment method on the contract, issuer or draft.");
+    if (!invoice.paymentMethod && !issuer.paymentMethod) add("payment_method", "Add a payment method if the customer needs payment instructions.", "Warning");
     if (!terms.period) add("penalty_period", "Record the verified ECB and French legal rates for the issue-date semester.");
     if (invoice.latePenaltyBasis === "RequiresReview" || (invoice.latePenaltyBasis === "Fixed" && invoice.latePenaltyRate == null)) {
       add("contract_penalty_review", "Resolve the contract’s late-payment clause before selecting the rate to print.", "Review");

@@ -10,7 +10,8 @@ import { InvoiceIssuanceService } from "@/services/invoice-issuance.service";
 import { InvoiceService } from "@/services/invoice.service";
 import { cancelContractPaymentRequest, createContractPaymentRequest, paymentRequestPdf, recordContractAdvance } from "@/services/payment-request.service";
 import { cancelContractPaymentRequestAction } from "@/actions/contract-billing.actions";
-import { previewInvoiceDeletionAction, setInvoiceTrashAction } from "@/actions/invoice.actions";
+import { previewInvoiceDeletionAction, setInvoiceTrashAction, updateInvoiceStatusAction } from "@/actions/invoice.actions";
+import { editInvoiceDraftAction } from "@/actions/invoice-compliance.actions";
 import { invoiceTransaction } from "@/services/invoice-record";
 import { readFullInvoicePdf } from "@/lib/mcp/document-text";
 import { InvoiceSchema } from "@/schemas";
@@ -163,10 +164,10 @@ describe("contract installment billing", () => {
   });
 
   it("issues €600 and €500 against the two €500 defaults with no fabricated receipts", async () => {
-    const { contract, issuer } = await fixture();
+    const { contract, issuer } = await fixture("Completed");
     const first = await InvoiceService.prepareInstallment({ contractId: contract.id, periodDay: "2026-12-01", slot: 1,
-      changes: { serviceApprovalEvidence: approved }, additionalItems: [line(100, "SoftwareReimbursement")] });
-    expect(first).toMatchObject({ total: 600, taxAmount: 0, advancePaymentDate: null, serviceDate: null });
+      changes: { serviceDate: "2026-12-01", serviceApprovalEvidence: approved }, additionalItems: [line(100, "SoftwareReimbursement")] });
+    expect(first).toMatchObject({ total: 600, taxAmount: 0, advancePaymentDate: null, serviceDate: new Date("2026-12-01") });
     expect(await InvoiceService.draftFindings(first.id)).toEqual([]);
     const issued = await InvoiceIssuanceService.issue(first.id);
     expect(issued.invoiceNumber).toBe(`${issuer.sequencePrefix}-000001`);
@@ -176,11 +177,20 @@ describe("contract installment billing", () => {
     const second = await InvoiceService.prepareInstallment(input);
     expect((await InvoiceService.prepareInstallment(input)).id).toBe(second.id);
     const findings = await InvoiceService.draftFindings(second.id);
-    expect(findings.map(({ code }) => code)).toContain("service_approval");
+    expect(findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "service_approval", requirement: "Contract", fields: ["serviceApprovalEvidence"] }),
+      expect.objectContaining({ code: "service_date", requirement: "French law", mcpTools: ["update_invoice"] }),
+    ]));
     await expect(InvoiceIssuanceService.issue(second.id)).rejects.toMatchObject({ findings });
-    await InvoiceService.updateDraft(second.id, { serviceApprovalEvidence: approved });
-    const final = await InvoiceIssuanceService.issue(second.id);
+    await InvoiceService.updateDraft(second.id, { serviceDate: "2026-12-16", serviceApprovalEvidence: approved });
+    expect(await InvoiceService.draftFindings(second.id)).toEqual([expect.objectContaining({ code: "future_service" })]);
+    expect(await editInvoiceDraftAction(second.id, { serviceDate: "2026-12-15" })).toMatchObject({ success: true });
+    expect(await InvoiceService.previewDraft(second.id)).toMatchObject({ findings: [], nextInvoiceNumber: `${issuer.sequencePrefix}-000002` });
+    expect(await updateInvoiceStatusAction(second.id, "Issued", true)).toMatchObject({ success: true });
+    const final = await db.invoice.findUniqueOrThrow({ where: { id: second.id } });
     expect(final).toMatchObject({ total: 500, invoiceNumber: `${issuer.sequencePrefix}-000002`, sentAt: null, paymentDate: null });
+    expect(final).toMatchObject({ serviceDate: new Date("2026-12-15"), billingPeriodStart: new Date("2026-12-01"),
+      billingPeriodEnd: new Date("2026-12-31") });
     expect(final.dueDate.toISOString().slice(0, 10)).toBe("2026-12-22");
     expect(await getInstallmentPlan(contract.id, "2026-12-15")).toMatchObject({ scheduledTotal: 1000, installmentInvoiced: 1000, supplementaryInvoiced: 100, remaining: 0 });
     expect(await db.payment.count({ where: { invoice: { contractId: contract.id } } })).toBe(0);
@@ -193,6 +203,16 @@ describe("contract installment billing", () => {
     }));
     expect(await InvoiceService.draftFindings(duplicate.id)).toEqual(expect.arrayContaining([expect.objectContaining({ code: "duplicate_installment" })]));
     await expect(InvoiceIssuanceService.issue(duplicate.id)).rejects.toThrow(/already been billed/);
+  });
+
+  it("issues a reviewed subscription installment at the start without recording performance or receipt", async () => {
+    const { contract } = await fixture();
+    const draft = await InvoiceService.prepareInstallment({ contractId: contract.id, periodDay: "2026-12-01", slot: 1 });
+    expect(await InvoiceService.draftFindings(draft.id)).toEqual([]);
+    expect(await InvoiceIssuanceService.issue(draft.id)).toMatchObject({
+      status: "Issued", billingMode: "RecurringAdvance", issueDate: new Date("2026-12-01"),
+      serviceDate: null, advancePaymentDate: null, paymentDate: null,
+    });
   });
 
   it("supports partial billing, explicit discounts, and standalone supplementary charges at distinct VAT rates", async () => {
@@ -280,7 +300,7 @@ describe("contract installment billing", () => {
     vi.setSystemTime(new Date("2026-12-31T12:00:00Z"));
     const final = await InvoiceService.createInvoice(InvoiceSchema.parse({
       clientId: client.id, contractId: contract.id, issueDate: "2026-12-31", billingMode: "Completed", installmentSlot: 2,
-      billingPeriodStart: "2026-12-01", billingPeriodEnd: "2026-12-31", serviceApprovalEvidence: approved,
+      billingPeriodStart: "2026-12-01", billingPeriodEnd: "2026-12-31", serviceApprovalEvidence: approved, serviceDate: "2026-12-31",
       items: [{ description: "Final balance after advance", unitPrice: 500, quantity: 1, billingCategory: "Installment" }],
     }));
     await InvoiceService.updateDraft(final.id, { advanceInvoiceId: advance.id });

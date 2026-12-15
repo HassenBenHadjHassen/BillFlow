@@ -78,6 +78,7 @@ export function InvoiceBuilder({
   const [issuerId, setIssuerId] = useState("");
   const [numberOverride, setNumberOverride] = useState<string | null>(null);
   const [issueDate, setIssueDate] = useState(today);
+  const [serviceDate, setServiceDate] = useState("");
   const [dueDateOverride, setDueDateOverride] = useState<string | null>(null);
   const [currencyOverride, setCurrencyOverride] = useState<string | null>(null);
   const [periodStart, setPeriodStart] = useState(initialPeriodStart ?? "");
@@ -154,6 +155,7 @@ export function InvoiceBuilder({
         issuerId: contract?.issuerId ? undefined : issuerId || undefined,
         invoiceNumber: numberOverride ?? undefined,
         issueDate,
+        serviceDate: serviceDate || undefined,
         dueDate: dueDateOverride ?? undefined,
         currency: currencyOverride ?? undefined,
         notes: notesOverride ?? undefined,
@@ -239,6 +241,9 @@ export function InvoiceBuilder({
                   <Input id="invoice-due" type="date" required min={issueDate} value={dueDate} onChange={(event) => setDueDateOverride(event.target.value || null)} />
                   {dueDateOverride ? <button type="button" className="bf-link" onClick={() => setDueDateOverride(null)}>Use payment terms</button>
                     : <p className="text-xs text-muted-foreground">Payment terms from {defaults.paymentTerms.source ?? "application"} settings</p>}
+                </Field>
+                <Field id="invoice-service" label="Actual completion or delivery date">
+                  <Input id="invoice-service" type="date" max={today} value={serviceDate} onChange={(event) => setServiceDate(event.target.value)} />
                 </Field>
               </div>
               <details className="text-xs text-slate-600 dark:text-slate-300" open={initialPeriodStart || initialPeriodEnd ? true : undefined}>

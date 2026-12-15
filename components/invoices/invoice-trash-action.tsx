@@ -16,6 +16,7 @@ export function InvoiceTrashAction({ invoice, iconOnly = false }: {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof previewInvoiceDeletionAction>> | null>(null);
+  const [restoreReference, setRestoreReference] = useState("");
   const router = useRouter();
   const { toast } = useToast();
   if (invoice.status !== "Draft" && invoice.status !== "Cancelled") return null;
@@ -36,7 +37,7 @@ export function InvoiceTrashAction({ invoice, iconOnly = false }: {
     try {
       const approval = preview?.success ? { previewToken: preview.previewToken,
         cancelUnpaidRequests: preview.invoice.cancelPaymentRequest } : undefined;
-      const result = await setInvoiceTrashAction(invoice.id, !restore, approval);
+      const result = await setInvoiceTrashAction(invoice.id, !restore, approval, restore ? restoreReference.trim() || undefined : undefined);
       if (!result.success) {
         toast({ title: "Invoice could not be updated", description: result.error, type: "error" });
         if (!restore) await openDeletion();
@@ -58,20 +59,31 @@ export function InvoiceTrashAction({ invoice, iconOnly = false }: {
     <Button type="button" variant={iconOnly ? "ghost" : "outline"} size={iconOnly ? "icon" : "sm"}
       className={iconOnly ? "h-8 w-8" : undefined} disabled={busy} isLoading={restore && busy}
       aria-label={`${label} invoice ${invoice.invoiceNumber}`} title={`${label} invoice`}
-      onClick={() => restore ? void changeTrash() : void openDeletion()}>
+      onClick={() => {
+        if (restore) {
+          setRestoreReference("");
+          if (invoice.status === "Draft") setConfirm(true);
+          else void changeTrash();
+        } else void openDeletion();
+      }}>
       <Icon className="h-4 w-4" aria-hidden="true" />
       {!iconOnly && label}
     </Button>
     <Dialog open={confirm} onOpenChange={(open) => { if (!busy) setConfirm(open); }}>
       <DialogHeader>
-        <DialogTitle>{invoice.status === "Draft" ? "Delete this draft invoice?" : "Delete this invoice?"}</DialogTitle>
-        <DialogDescription>{!preview ? "Checking for linked payment requests…" :
+        <DialogTitle>{restore ? "Restore draft invoice" : invoice.status === "Draft" ? "Delete this draft invoice?" : "Delete this invoice?"}</DialogTitle>
+        <DialogDescription>{restore ? "Keep the original draft reference or enter a new one if it’s already in use." : !preview ? "Checking for linked payment requests…" :
           !preview.success ? preview.error : deletion?.blocker ?? (cancelRequest
             ? `This invoice has an unpaid payment request. The payment request will be cancelled and the ${invoice.status === "Draft" ? "draft " : ""}invoice moved to Trash.`
             : "You can restore this invoice from Trash on the Invoices page.")}</DialogDescription>
       </DialogHeader>
+      {restore && <label className="bf-field">Draft reference
+        <input className="bf-input" maxLength={100} placeholder={invoice.invoiceNumber} value={restoreReference}
+          onChange={(event) => setRestoreReference(event.target.value)} />
+      </label>}
       <DialogFooter>
-        <Button type="button" variant="outline" onClick={() => setConfirm(false)} disabled={busy}>Keep invoice</Button>
+        <Button type="button" variant="outline" onClick={() => setConfirm(false)} disabled={busy}>{restore ? "Cancel" : "Keep invoice"}</Button>
+        {restore && <Button type="button" onClick={changeTrash} isLoading={busy}>Restore draft</Button>}
         {deletion?.blocker && request && <Link className="bf-button-primary" onClick={() => setConfirm(false)}
           href={`/invoices/${invoice.id}#payment-request-${request.id}`}>Review payment request</Link>}
         {deletion && !deletion.blocker && <Button type="button" variant="destructive" onClick={changeTrash} isLoading={busy}>

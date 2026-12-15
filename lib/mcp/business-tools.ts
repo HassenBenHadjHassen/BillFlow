@@ -8,7 +8,7 @@ import db from "@/lib/db";
 import { calculateInvoiceTotals, calculateItemTotal, roundMoney } from "@/lib/financial";
 import { INVOICE_TAX_RATE } from "@/lib/invoice";
 import { ClientSchema, ContractAdvanceReceiptFields, ContractSchema, DocumentClassification, HistoricalInstallmentFields, InvoiceFields, InvoiceItemSchema,
-  InvoiceSchema, PaymentSchema, PrepareInstallmentFields, RecurringScheduleFields } from "@/schemas";
+  InvoiceSchema, PaymentSchema, PrepareInstallmentFields, RecurringScheduleFields, SaveInvoiceSchema } from "@/schemas";
 import { ClientService } from "@/services/client.service";
 import { ContractService } from "@/services/contract.service";
 import { RecurringBillingService } from "@/services/recurring.service";
@@ -205,7 +205,10 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     description: "Check draft readiness for issuance and list missing invoice details or conflicting terms.",
     inputSchema: { invoiceId: recordId }, annotations: READ_ONLY, _meta: readMeta,
   }, async ({ invoiceId }) => {
-    try { return result({ findings: await InvoiceService.draftFindings(key(invoiceId, "invoice")) }); }
+    try {
+      const { findings, nextInvoiceNumber } = await InvoiceService.previewDraft(key(invoiceId, "invoice"));
+      return result({ findings, nextInvoiceNumber });
+    }
     catch { return unavailable("Choose a draft. Use the historical audit for issued invoices."); }
   });
   server.registerTool("list_contract_installments", {
@@ -262,8 +265,12 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
   }, async ({ invoiceId }) => {
     const id = key(invoiceId, "invoice");
     try {
-      const { invoice, findings } = await InvoiceService.previewDraft(id);
+      const { invoice, findings, nextInvoiceNumber } = await InvoiceService.previewDraft(id);
       return result({ ...invoiceResult(invoice), issueDate: dateKey(invoice.issueDate), dueDate: dateKey(invoice.dueDate),
+        draftReference: invoice.draftReference ?? invoice.invoiceNumber, nextInvoiceNumber, billingMode: invoice.billingMode ?? "Completed",
+        serviceDate: dateKey(invoice.serviceDate) || null, advancePaymentDate: dateKey(invoice.advancePaymentDate) || null,
+        billingPeriodStart: dateKey(invoice.billingPeriodStart) || null, billingPeriodEnd: dateKey(invoice.billingPeriodEnd) || null,
+        installmentSlot: invoice.installmentSlot, serviceApprovalEvidence: invoice.serviceApprovalEvidence,
         items: invoice.items, subtotal: invoice.subtotal, taxAmount: invoice.taxAmount, findings,
         pdfUrl: invoice.pdfUrl && new URL(invoice.pdfUrl, base).href, url: url(base, "invoice", id) });
     } catch { return unavailable("Choose an active draft invoice."); }
@@ -351,6 +358,16 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     const reminder = await previewInvoiceReminder(key(invoiceId, "invoice"));
     return reminder ? result(reminder) : unavailable("Choose an issued invoice with an outstanding balance and a verified recipient.");
   });
+  server.registerTool("list_invoice_payments", {
+    description: "Read payments recorded against a specific invoice. Use the invoice ID returned by search or preview.",
+    inputSchema: { invoiceId: recordId }, annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ invoiceId }) => {
+    const id = key(invoiceId, "invoice");
+    const invoice = await InvoiceService.getInvoiceById(id);
+    if (!invoice) return unavailable("Choose an existing invoice.");
+    return result({ invoiceId: id, invoiceNumber: invoice.invoiceNumber, currency: invoice.currency,
+      remainingBalance: invoice.remainingBalance, payments: invoice.payments });
+  });
   const scopes = [MCP_SCOPE, MCP_WRITE_SCOPE];
   const writeMeta = { securitySchemes: [{ type: "oauth2", scopes }] };
   const writeAnnotation = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -373,12 +390,12 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
       }
       try { return result(await run(inputSchema.parse(args), context.authInfo)); }
       catch (error) {
-        if (error instanceof InvoiceComplianceError) return unavailable(error.message);
+        if (error instanceof InvoiceComplianceError) return { ...result({ error: error.message, findings: error.findings }), isError: true };
         if (error instanceof BillFlowActionError) return unavailable(error.message);
         if (error instanceof ConfigurationError) return unavailable(error.message);
-        if (error instanceof z.ZodError) return unavailable(error.issues.map((issue) => issue.message).join(" "));
-        if (error instanceof Error && /^(Choose |An invoice |The invoice total |The invoice, draft or payments changed|Upload rejected:|Invalid .* file:|File .*not supported|File type .*not supported)/.test(error.message)) return unavailable(error.message);
-        return unavailable("BillFlow could not complete this action. Check the original record and reuse the same request ID if retrying.");
+        if (error instanceof z.ZodError) return { ...result({ error: "Review the supplied fields.", issues: error.issues }), isError: true };
+        if (error instanceof Error && /^(Choose |Enter |Confirm |Review |Record |Use |An invoice |That payment |The (invoice|issue date|next legal|payment|request|contract)|Upload rejected:|Invalid .* file:|File .*not supported|File type .*not supported)/.test(error.message)) return unavailable(error.message);
+        return unavailable(`BillFlow could not finish ${name}. Check the referenced record and reuse the same request ID to retry.`);
       }
     });
   }
@@ -461,24 +478,40 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
       return { ...client, url: url(base, "client", client.id) };
     });
 
-  writeTool("create_invoice", "Generate a draft invoice and its PDF after explicit confirmation. Use an existing client ID. Use the linked contract and issuer defaults for known billing terms. Review the draft before issuing or emailing it separately.",
-    InvoiceFields.extend({ requestId, confirmed: confirmation }), async ({ requestId, confirmed, ...input }) => {
+  writeTool("create_invoice", "Save an editable draft and its PDF using the existing client, contract and issuer defaults. Review it before issuing or emailing separately.",
+    InvoiceFields.extend({ requestId, confirmed: confirmation.optional() }), async ({ requestId, confirmed: _confirmed, ...input }) => {
       const data = InvoiceSchema.parse({ ...input, clientId: key(input.clientId, "client"), contractId: input.contractId ? key(input.contractId, "contract") : input.contractId });
       const invoice = await runMutation("create_invoice", requestId, data, async (transaction) => invoiceResult(await InvoiceService.createInvoice(data, { transaction })));
       return { ...invoice, url: url(base, "invoice", invoice.id) };
     });
 
-  writeTool("update_invoice", "Update a draft invoice and regenerate its PDF. Supply only the fields to change. If items is present, it replaces all line items. Confirm changes with the user before editing.",
-    z.object({ requestId, invoiceId: recordId, changes: invoicePatch, confirmed: confirmation }), async ({ requestId, invoiceId, changes }) => {
+  writeTool("update_invoice", "Update an editable draft and its PDF. Set changes.invoiceNumber to rename the draft reference. Supply only the changed fields. If items is present it replaces all line items.",
+    z.object({ requestId, invoiceId: recordId, changes: invoicePatch, confirmed: confirmation.optional() }), async ({ requestId, invoiceId, changes }, auth) => {
       if (!Object.keys(changes).length) throw new BillFlowActionError("Provide at least one invoice field to change.");
       const id = key(invoiceId, "invoice");
-      const invoice = await runMutation("update_invoice", requestId, { id, changes }, async (transaction) => {
-        const send = await transaction.tx.mcpOperation.findUnique({ where: { id: operationId("send_invoice", id) } });
-        if (send) throw new BillFlowActionError("This invoice has been emailed or its delivery is still being checked. Review the invoice in BillFlow before editing it.");
-        return invoiceResult(await InvoiceService.updateDraft(id, changes, transaction));
-      });
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      const invoice = await runMutation("update_invoice", requestId, { id, changes }, async (transaction) =>
+        invoiceResult(await InvoiceService.updateDraft(id, changes, transaction, actor)));
       return { ...invoice, url: url(base, "invoice", invoice.id) };
-    }, { destructive: true });
+    });
+
+  writeTool("import_invoice", "Register an invoice that was already issued outside BillFlow. Use its original number, dates and amounts, and attach its PDF when available. Confirm the historical record before importing.",
+    SaveInvoiceSchema.extend({ requestId, confirmed: confirmation, file: chatGptFile.optional() }),
+    async ({ requestId, confirmed: _confirmed, file, ...values }, auth) => {
+      const input = { ...values, clientId: key(values.clientId, "client"), contractId: values.contractId ? key(values.contractId, "contract") : values.contractId };
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      const identity = { input, fileId: file?.file_id, actorId: actor.id };
+      const replay = await db.mcpOperation.findUnique({ where: { id: operationId("import_invoice", requestId) } });
+      if (replay) return operationResult(replay, requestHash(identity));
+      const download = file && await downloadChatGptFile(file);
+      return runMutation("import_invoice", requestId, identity, async (transaction) => {
+        const invoice = await InvoiceService.saveInvoiceWithFile(input, download && {
+          buffer: download.buffer, fileName: download.filename, mimeType: download.mimeType,
+        }, { transaction });
+        await auditConfiguration(transaction.tx, actor, "import_invoice", invoice.id, {}, { invoiceNumber: invoice.invoiceNumber });
+        return { ...invoiceResult(invoice), url: url(base, "invoice", invoice.id) };
+      });
+    }, { file: true });
 
   writeTool("set_invoice_trash", "Move an unissued draft or cancelled invoice to Trash, or restore it, after explicit owner approval. Preserves the invoice number, PDF, and history.",
     z.object({ requestId, invoiceId: recordId, action: z.enum(["trash", "restore"]), confirmed: confirmation }),
@@ -515,12 +548,13 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
       });
     }, { destructive: true });
 
-  writeTool("restore_invoice", "Restore an invoice from Trash after explicit owner approval. Cancelled payment requests stay cancelled.",
-    z.object({ requestId, invoiceId: recordId, confirmed: confirmation }), async ({ invoiceId, requestId }, auth) => {
+  writeTool("restore_invoice", "Restore an invoice from Trash. Supply invoiceNumber if an archived draft needs a new provisional reference. Cancelled requests stay cancelled.",
+    z.object({ requestId, invoiceId: recordId, confirmed: confirmation, invoiceNumber: InvoiceFields.shape.invoiceNumber }),
+    async ({ invoiceId, requestId, invoiceNumber }, auth) => {
       const id = key(invoiceId, "invoice");
       const actor = { id: ownerId(auth), source: "mcp" as const };
-      return runMutation("restore_invoice", requestId, { id, actorId: actor.id }, async (transaction) => {
-        const invoice = await InvoiceService.setInvoiceTrash(id, false, actor, transaction);
+      return runMutation("restore_invoice", requestId, { id, actorId: actor.id, ...(invoiceNumber && { invoiceNumber }) }, async (transaction) => {
+        const invoice = await InvoiceService.setInvoiceTrash(id, false, actor, transaction, invoiceNumber);
         return { id, invoiceNumber: invoice.invoiceNumber, status: invoice.status, inTrash: invoice.isArchived, url: url(base, "invoice", id) };
       });
     });
@@ -638,24 +672,30 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
     PaymentSchema.extend({ requestId, currency, amount: z.number().finite().min(0.01), paymentDate: date }), async ({ requestId, currency, ...input }) => {
       const invoiceId = key(input.invoiceId, "invoice");
       const payment = await runMutation("record_payment", requestId, { ...input, currency, invoiceId }, async ({ tx }) => {
-        const invoice = await tx.invoice.findFirst({ where: { id: invoiceId, isArchived: false, status: { notIn: ["Draft", "Cancelled", "Superseded"] } },
+        const invoice = await tx.invoice.findUnique({ where: { id: invoiceId },
           include: { payments: true, correctionRoot: { include: { payments: true } } } });
         if (!invoice) throw new BillFlowActionError("Choose an active invoice before recording payment.");
-        if (invoice.currency !== currency) throw new BillFlowActionError(`Record the payment in the invoice currency (${invoice.currency}).`);
-        const amount = roundMoney(input.amount);
         const payments = invoice.correctionRoot?.payments ?? invoice.payments;
         const paid = roundMoney(payments.reduce((sum, item) => sum + item.amount, 0));
-        if (!Number.isSafeInteger(Math.round(amount * 100)) || amount > roundMoney(invoice.total - paid)) {
-          throw new BillFlowActionError("The payment must fit within the invoice’s remaining balance.");
-        }
-        if (input.reference && payments.some((item) => item.reference === input.reference)) {
-          throw new BillFlowActionError("A payment with that reference is already recorded for this invoice.");
-        }
-        const saved = await PaymentService.recordPayment({ ...input, amount, invoiceId }, tx);
+        const saved = await PaymentService.recordPayment({ ...input, currency, invoiceId }, tx);
         const updated = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, select: { status: true } });
         return { paymentId: saved.id, invoiceId, currency, amount: saved.amount, remainingBalance: roundMoney(invoice.total - paid - saved.amount), status: updated.status };
       });
       return { ...payment, url: url(base, "invoice", invoiceId) };
+    });
+
+  writeTool("correct_payment_date", "Correct a payment’s received date from bank evidence after owner approval. Reconciled advances and correction ledgers remain protected.",
+    z.object({ requestId, confirmed: confirmation, paymentId: recordId, paymentDate: date, evidence: z.string().trim().min(10).max(2000) }),
+    async ({ requestId, paymentId, paymentDate, evidence }, auth) => {
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      const id = key(paymentId, "payment");
+      return runMutation("correct_payment_date", requestId, { id, paymentDate, evidence, actorId: actor.id }, async ({ tx }) => {
+        const previous = await tx.payment.findUnique({ where: { id } });
+        if (!previous) throw new BillFlowActionError("Choose an existing payment.");
+        const payment = await PaymentService.updatePaymentDate(id, paymentDate, tx);
+        await auditConfiguration(tx, actor, "correct_payment_date", id, { paymentDate: previous.paymentDate }, { paymentDate, evidence });
+        return { payment, url: url(base, "invoice", payment.invoiceId) };
+      });
     });
 
   writeTool("send_invoice", "Email the invoice PDF to the client’s saved billing address. Ask the user to confirm the invoice and the exact recipient before invoking. BillFlow checks the supplied email against the client record and prevents duplicate deliveries.",

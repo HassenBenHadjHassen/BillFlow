@@ -1,5 +1,7 @@
 # BillFlow MCP configuration
 
+For the complete operational catalog, see the [invoice workflow audit](invoice-workflow-audit.md#mcp-capability-inventory).
+
 Use the owner-authorized HTTPS BillFlow connection. The local stdio connection retains its existing read-only catalog. The configuration read tools use `billflow.read`. Previews of proposed changes and all configuration writes require `billflow.write` in addition to the read scope.
 
 | Tool | Purpose and inputs |

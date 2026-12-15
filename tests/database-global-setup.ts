@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -25,7 +25,10 @@ export default function setup(project: TestProject) {
     const schema = execFileSync(process.execPath, ["node_modules/prisma/build/index.js", "migrate", "diff",
       "--from-empty", "--to-schema-datamodel", "prisma/schema.prisma", "--script"], { cwd: root, encoding: "utf8" });
     const sqlite = new DatabaseSync(database);
-    try { sqlite.exec(schema); }
+    try {
+      sqlite.exec(schema);
+      sqlite.exec(readFileSync(path.join(root, "prisma/invoice-reference-lifecycle-upgrade.sql"), "utf8"));
+    }
     finally { sqlite.close(); }
     project.provide("databaseFixture", database);
   } catch (error) {

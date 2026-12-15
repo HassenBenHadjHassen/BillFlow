@@ -3,12 +3,14 @@ import { PaymentInput } from "@/schemas";
 import { calculateInvoicePaymentStatus, roundMoney } from "@/lib/financial";
 import type { Prisma } from "@prisma/client";
 import { invoiceTransaction } from "./invoice-record";
+import { dateKey, frenchDate } from "@/lib/invoice-compliance";
+import { BillFlowActionError } from "@/lib/mcp/mutations";
 
 export class PaymentService {
   /**
    * Records a payment against an invoice and updates invoice status accordingly
    */
-  static async recordPayment(data: PaymentInput, transaction?: Prisma.TransactionClient) {
+  static async recordPayment(data: PaymentInput & { currency?: string }, transaction?: Prisma.TransactionClient) {
     const paymentAmount = roundMoney(data.amount);
     const paymentDate = new Date(data.paymentDate);
 
@@ -22,13 +24,14 @@ export class PaymentService {
       if (invoice.isArchived || ["Draft", "Cancelled", "Superseded"].includes(invoice.status) || invoice.kind === "CreditNote") {
         throw new Error("Choose an active issued invoice to record a payment.");
       }
-      if (!Number.isFinite(paymentDate.getTime()) || !Number.isSafeInteger(Math.round(paymentAmount * 100)) || paymentAmount <= 0) {
-        throw new Error("Enter a valid payment amount and date.");
+      if (data.currency && data.currency !== invoice.currency) throw new BillFlowActionError(`Record the payment in the invoice currency (${invoice.currency}).`);
+      if (!dateKey(paymentDate) || dateKey(paymentDate) > frenchDate() || !Number.isSafeInteger(Math.round(paymentAmount * 100)) || paymentAmount <= 0) {
+        throw new BillFlowActionError("Enter a positive payment amount and the actual date received, on or before today.");
       }
       const ledger = invoice.correctionRoot ?? invoice;
       const existingPaid = ledger.payments.reduce((sum, p) => sum + p.amount, 0);
       const newTotalPaid = roundMoney(existingPaid + paymentAmount);
-      if (newTotalPaid > invoice.total) throw new Error("The payment exceeds the outstanding balance.");
+      if (newTotalPaid > invoice.total) throw new BillFlowActionError("The payment must fit within the invoice’s remaining balance.");
       if (data.reference && ledger.payments.some(({ reference }) => reference === data.reference)) {
         throw new Error("That payment reference is already recorded.");
       }
@@ -113,13 +116,13 @@ export class PaymentService {
   /**
    * Updates the payment date ("got paid at") for a specific payment and keeps invoice in sync
    */
-  static async updatePaymentDate(paymentId: string, paymentDateInput: string | Date) {
+  static async updatePaymentDate(paymentId: string, paymentDateInput: string | Date, transaction?: Prisma.TransactionClient) {
     const paymentDate = new Date(paymentDateInput);
-    if (isNaN(paymentDate.getTime())) {
-      throw new Error("Invalid payment date");
+    if (!dateKey(paymentDate) || dateKey(paymentDate) > frenchDate()) {
+      throw new BillFlowActionError("Enter the actual payment date, on or before today.");
     }
 
-    return db.$transaction(async (tx) => {
+    const update = async (tx: Prisma.TransactionClient) => {
       const payment = await tx.payment.findUnique({
         where: { id: paymentId },
         include: {
@@ -134,23 +137,27 @@ export class PaymentService {
       if (!payment) throw new Error("Payment not found");
       if (payment.invoice.billingMode === "AdvancePayment") throw new Error("Review the linked contractual advance before changing its reconciled receipt.");
       if (payment.invoice.isArchived) throw new Error("Restore the invoice before changing its payments.");
-      if (payment.invoice.status === "Superseded") throw new Error("This payment is part of an approved correction and its receipt date is retained.");
+      if (["Cancelled", "Superseded"].includes(payment.invoice.status)) {
+        throw new BillFlowActionError("Review the archived financial history for this invoice. Its cancelled or superseded payment entries retain their original receipt dates.");
+      }
 
       const updatedPayment = await tx.payment.update({
         where: { id: paymentId },
         data: { paymentDate },
       });
 
-      // Update the invoice's paymentDate if this payment is the latest or if fully paid
-      if (payment.invoice.status === "Paid" || !payment.invoice.paymentDate) {
+      if (payment.invoice.status === "Paid") {
+        const latest = payment.invoice.payments.reduce((date, entry) =>
+          entry.id !== paymentId && entry.paymentDate > date ? entry.paymentDate : date, paymentDate);
         await tx.invoice.update({
           where: { id: payment.invoiceId },
-          data: { paymentDate },
+          data: { paymentDate: latest },
         });
       }
 
       return updatedPayment;
-    });
+    };
+    return transaction ? update(transaction) : invoiceTransaction(({ tx }) => update(tx));
   }
 
   static async getPayments(invoiceId?: string) {

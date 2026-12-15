@@ -92,10 +92,11 @@ export async function savePenaltyPeriodAction(values: unknown) {
 }
 
 export async function editInvoiceDraftAction(id: string, values: unknown) {
-  await requireAuth();
+  const user = await requireAuth();
   try {
-    const draft = await InvoiceService.updateDraft(id, InvoiceFields.partial().parse(values));
+    const draft = await InvoiceService.updateDraft(id, InvoiceFields.partial().parse(values), undefined, { id: user.id, source: "dashboard" });
     revalidatePath(`/invoices/${id}`);
+    revalidatePath("/invoices");
     return { success: true as const, pdfUrl: draft.pdfUrl };
   } catch (error) {
     return failure(error);

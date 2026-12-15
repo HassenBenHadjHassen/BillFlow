@@ -182,7 +182,10 @@ it("previews and audits configuration changes, applies defaults, and preserves i
   await call("check_configuration_readiness", { proposal: { action: "update_contract_invoice_terms", contractId: contract.id,
     changes: { issuerId }, evidence } }, /RequiresReview/);
   await approve("update_contract_invoice_terms", { contractId: contract.id, changes: { issuerId, paymentTerms: 7, purchaseOrder: "PO-FIXTURE",
-    paymentMethod: "DirectDebit", latePenaltyBasis: "StatutoryDefault" }, evidence });
+    paymentMethod: "DirectDebit", latePenaltyBasis: "StatutoryDefault", recurringInvoiceTerms: {
+      frequency: "Monthly", effectiveFrom: "2026-12-01", amount: 1000, installments: [{ offsetDays: 0, amount: 500 }, { offsetDays: 14, amount: 500 }],
+      billingMode: "Completed", allowPaymentRequests: true, requireServiceApproval: true, allowAdditionalCharges: true, contractEvidence: evidence,
+    } }, evidence });
   expect((await call("get_contract_invoice_terms", { contractId: contract.id })).contract).toMatchObject({ issuerId, paymentTerms: 7,
     purchaseOrder: "PO-FIXTURE", client: { purchaseOrderRequired: true }, issuer: { defaultVatTreatment: "Franchise" } });
   expect((await call("check_configuration_readiness")).defaultIssuerId).toBe(issuerId);
@@ -209,10 +212,22 @@ it("previews and audits configuration changes, applies defaults, and preserves i
   await call("approve_numbering_cutover", { ...cutoverWrite, requestId: request("second-cutover") }, /already been approved/i);
 
   const draft = await call("create_invoice", { clientId: client.id, contractId: contract.id, issueDate: "2026-12-15",
-    serviceDate: "2026-12-14", items: [{ description: "Support", quantity: 1, unitPrice: 500 }],
-    requestId: request("inherited-draft"), confirmed: true });
+    billingPeriodStart: "2026-12-01", billingPeriodEnd: "2026-12-31", installmentSlot: 2,
+    items: [{ description: "Support", quantity: 1, unitPrice: 500, billingCategory: "Installment" }],
+    requestId: request("inherited-draft") });
   expect(await db.invoice.findUniqueOrThrow({ where: { id: draft.id } })).toMatchObject({ issuerId, dueDate: new Date("2026-12-22"),
     vatTreatment: "Franchise", currency: "EUR", status: "Draft", taxAmount: 0 });
+  const blocked = await call("check_invoice_compliance", { invoiceId: draft.id });
+  expect(blocked.findings).toContainEqual(expect.objectContaining({ code: "service_date", mcpTools: ["update_invoice"] }));
+  await call("issue_invoice", { invoiceId: draft.id, requestId: request("issue"), confirmed: true }, /Enter when the billed services/);
+  const reference = `DECEMBER-${suffix}`;
+  await call("update_invoice", { invoiceId: draft.id, requestId: request("record-completion"), changes: {
+    invoiceNumber: reference, serviceDate: "2026-12-15", serviceApprovalEvidence: evidence,
+  } });
+  expect(await call("preview_invoice", { invoiceId: draft.id })).toMatchObject({
+    findings: [], draftReference: reference, nextInvoiceNumber: `${profile.sequencePrefix}-000004`,
+    serviceDate: "2026-12-15", billingPeriodStart: "2026-12-01", billingPeriodEnd: "2026-12-31",
+  });
   await call("issue_invoice", { invoiceId: draft.id, requestId: request("issue"), confirmed: true });
   const issued = await db.invoice.findUniqueOrThrow({ where: { id: draft.id } });
   expect(issued.invoiceNumber).toBe(`${profile.sequencePrefix}-000004`);
@@ -298,13 +313,13 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
     "get_application_settings", "get_configuration_schema", "get_effective_configuration", "get_configuration_history", "preview_configuration_changes",
     "get_invoice_issuer", "get_client", "get_contract_invoice_terms", "list_payment_rate_periods", "preview_numbering_cutover", "check_configuration_readiness",
     "preview_invoice", "list_trashed_invoices", "get_payment_request", "get_contract_payment_request", "list_contract_payment_requests",
-    "preview_invoice_deletion", "list_recurring_draft_schedules", "preview_invoice_reminder",
+    "preview_invoice_deletion", "list_recurring_draft_schedules", "preview_invoice_reminder", "list_invoice_payments",
     "configure_recurring_draft_schedule", "prepare_recurring_draft", "classify_document",
-    "create_contract", "update_contract", "create_client", "create_invoice", "update_invoice", "set_invoice_trash",
+    "create_contract", "update_contract", "create_client", "create_invoice", "update_invoice", "import_invoice", "set_invoice_trash",
     "delete_invoice", "bulk_delete_invoices", "restore_invoice",
     "apply_invoice_correction", "regenerate_draft_invoice_pdf", "issue_invoice",
     "create_replacement_invoice", "create_credit_note", "create_quote", "prepare_installment_invoice", "create_contract_payment_request",
-    "record_contract_advance", "cancel_contract_payment_request", "review_historical_installment", "record_payment", "send_invoice", "upload_document",
+    "record_contract_advance", "cancel_contract_payment_request", "review_historical_installment", "record_payment", "correct_payment_date", "send_invoice", "upload_document",
     "apply_configuration_changes", "create_invoice_issuer", "update_invoice_issuer", "update_client", "update_contract_invoice_terms",
     "create_payment_rate_period", "update_payment_rate_period", "approve_numbering_cutover",
     "update_application_settings", "reset_configuration_defaults", "set_billing_preferences", "archive_invoice_issuer",
@@ -317,13 +332,13 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
   ]);
   const confirmations = new Set([
     "configure_recurring_draft_schedule", "prepare_recurring_draft", "classify_document", "create_contract", "update_contract", "apply_invoice_correction",
-    "create_client", "create_invoice", "update_invoice", "set_invoice_trash", "regenerate_draft_invoice_pdf", "issue_invoice",
+    "create_client", "import_invoice", "correct_payment_date", "set_invoice_trash", "regenerate_draft_invoice_pdf", "issue_invoice",
     "prepare_installment_invoice", "create_contract_payment_request", "record_contract_advance", "review_historical_installment",
     "create_replacement_invoice", "create_credit_note", "send_invoice", ...configurationWrites,
     "delete_invoice", "bulk_delete_invoices", "restore_invoice", "cancel_contract_payment_request",
   ]);
   const writes = result.tools.filter((tool: { annotations: { readOnlyHint: boolean } }) => !tool.annotations.readOnlyHint);
-  expect(writes).toHaveLength(38);
+  expect(writes).toHaveLength(40);
   for (const { name, inputSchema, _meta } of writes) {
     expect(_meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE, MCP_WRITE_SCOPE] }]);
     expect(inputSchema.additionalProperties, name).toBe(false);
@@ -331,6 +346,8 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
     if (confirmations.has(name)) {
       expect(inputSchema.properties.confirmed, name).toMatchObject({ type: "boolean", const: true });
       expect(inputSchema.required, name).toContain("confirmed");
+    } else if (["create_invoice", "update_invoice"].includes(name)) {
+      expect(inputSchema.required, name).not.toContain("confirmed");
     } else {
       expect(inputSchema.properties, name).not.toHaveProperty("confirmed");
     }
@@ -481,10 +498,15 @@ it("creates records with write consent, replays writes safely, and reads the res
     expect(await call("update_invoice", { requestId: request("late-update"), invoiceId, confirmed: true, changes: { notes: "Changed" } }, true))
       .toMatchObject({ text: expect.stringContaining("has been emailed") });
 
-    const payment = { requestId: request("record_payment"), invoiceId, amount: 100, currency: "XTS", paymentDate: "2026-12-18", paymentMethod: "BankTransfer" };
+    const payment = { requestId: request("record_payment"), invoiceId, amount: 100, currency: "XTS", paymentDate: "2026-12-15", paymentMethod: "BankTransfer" };
     const paid = await call("record_payment", payment);
     expect(paid).toMatchObject({ amount: 100, remainingBalance: 200 });
     expect(await call("record_payment", payment)).toEqual(paid);
+    expect(await call("list_invoice_payments", { invoiceId })).toMatchObject({ payments: [{ id: paid.paymentId, amount: 100 }] });
+    expect(await call("correct_payment_date", { requestId: request("correct-date"), paymentId: paid.paymentId,
+      paymentDate: "2026-12-14", evidence: "Verified bank statement date.", confirmed: true })).toMatchObject({
+      payment: { id: paid.paymentId, paymentDate: "2026-12-14T00:00:00.000Z" },
+    });
     expect(await call("record_payment", { ...payment, requestId: request("overpayment"), amount: 250 }, true)).toMatchObject({ text: expect.stringContaining("remaining balance") });
     const summary = await call("get_financial_summary", { startDate: "2026-12-01", endDate: "2026-12-31" });
     expect(summary.totals).toContainEqual({ currency: "XTS", invoiced: 300, collected: 100, outstanding: 200, overdue: 200, invoiceCount: 1, paymentCount: 1 });

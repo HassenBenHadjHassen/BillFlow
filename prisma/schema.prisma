@@ -191,7 +191,7 @@ model Invoice {
   client             Client        @relation(fields: [clientId], references: [id], onDelete: Restrict)
   contractId         String?
   contract           Contract?     @relation(fields: [contractId], references: [id], onDelete: SetNull)
-  invoiceNumber      String        @unique
+  invoiceNumber      String        // Lifecycle-aware uniqueness is installed by invoice-reference-lifecycle-upgrade.sql.
   draftReference     String?
   issuerId           String?
   issuer             InvoiceIssuer? @relation(fields: [issuerId], references: [id], onDelete: Restrict)
@@ -253,6 +253,7 @@ model Invoice {
   installmentReview HistoricalInstallmentReview?
 
   @@unique([issuerId, sequenceNumber])
+  @@index([invoiceNumber])
   @@index([correctionRootId])
 
   @@index([clientId])

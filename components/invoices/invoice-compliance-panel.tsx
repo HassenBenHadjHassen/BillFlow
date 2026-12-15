@@ -25,17 +25,18 @@ type History = {
 function Findings({ findings }: { findings: ComplianceFinding[] }) {
   return findings.length ? (
     <ul className="list-disc space-y-1 pl-5 text-sm text-slate-600 dark:text-slate-300">
-      {findings.map(({ code, message, severity }, index) => <li key={code + index}>
-        <strong>{severity === "Warning" ? "Warning" : severity === "Review" ? "Review required" : "Blocks issuance"}.</strong> {message}
+      {findings.map(({ code, message, severity, requirement }, index) => <li key={code + index}>
+        <strong>{severity === "Warning" ? "Warning" : severity === "Review" ? "Review required" : "Blocks issuance"}{requirement && ` · ${requirement}`}.</strong> {message}
       </li>)}
     </ul>
   ) : null;
 }
 
-export function DraftCompliancePanel({ invoice, issuers, findings, installment }: {
+export function DraftCompliancePanel({ invoice, issuers, findings, nextInvoiceNumber, installment }: {
   invoice: Invoice & { items: InvoiceItem[] };
   issuers: { id: string; legalName: string }[];
   findings: ComplianceFinding[];
+  nextInvoiceNumber: string | null;
   installment?: { remaining: number; date: string; paymentTerms: number; allowRequest: boolean } | null;
 }) {
   const router = useRouter();
@@ -47,11 +48,13 @@ export function DraftCompliancePanel({ invoice, issuers, findings, installment }
   const [confirmIssue, setConfirmIssue] = useState(false);
   const addRow = () => setRows((current) => [...current, crypto.randomUUID()]);
   const codes = new Set(findings.filter(({ severity }) => severity !== "Warning").map(({ code }) => code));
-  const needsDate = codes.has("service_date") && (!invoice.billingMode || invoice.billingMode === "Completed");
+  const needsDate = (codes.has("service_date") || (codes.has("future_service") && Boolean(invoice.serviceDate))) &&
+    (!invoice.billingMode || invoice.billingMode === "Completed");
   const needsOperation = codes.has("operation_type");
-  const needsOrder = codes.has("purchase_order") || codes.has("purchase_order_applicability");
+  const needsOrder = codes.has("purchase_order");
+  const needsServiceApproval = codes.has("service_approval");
   const needsIssueDate = codes.has("issue_date");
-  const showQuickFix = needsDate || needsOperation || needsOrder || needsIssueDate;
+  const showQuickFix = needsDate || needsOperation || needsOrder || needsIssueDate || needsServiceApproval;
   async function saveMissing(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
@@ -61,6 +64,7 @@ export function DraftCompliancePanel({ invoice, issuers, findings, installment }
       const purchaseOrder = String(form.get("purchaseOrder") ?? "").trim();
       const result = await editInvoiceDraftAction(invoice.id, {
         ...(needsDate && { serviceDate: form.get("serviceDate") }),
+        ...(needsServiceApproval && { serviceApprovalEvidence: form.get("serviceApprovalEvidence") }),
         ...(needsOperation && { operationType: form.get("operationType") }),
         ...(needsOrder && { purchaseOrder: purchaseOrder || null, purchaseOrderRequired: Boolean(purchaseOrder) }),
         ...(needsIssueDate && { issueDate: currentDate, dueDate: String(form.get("dueDate")) }),
@@ -86,6 +90,7 @@ export function DraftCompliancePanel({ invoice, issuers, findings, installment }
     setBusy(true);
     try {
       const result = await editInvoiceDraftAction(invoice.id, {
+        invoiceNumber: text("invoiceNumber"),
         issuerId: text("issuerId"), issueDate: text("issueDate"), dueDate: text("dueDate"), vatTreatment: treatment || null,
         vatNotice: text("vatNotice"), notes: text("notes"), operationType: text("operationType"), deliveryAddress: text("deliveryAddress"),
         earlyDiscount: text("earlyDiscount"), latePenaltyRate: text("latePenaltyRate") === null ? null : Number(text("latePenaltyRate")),
@@ -124,8 +129,8 @@ export function DraftCompliancePanel({ invoice, issuers, findings, installment }
   }
   const dates = [
     ["issueDate", "Proposed issue date", invoice.issueDate], ["dueDate", "Payment deadline", invoice.dueDate],
-    ["serviceDate", "Service delivery date", invoice.serviceDate], ["advancePaymentDate", "Advance payment received on", invoice.advancePaymentDate],
-    ["billingPeriodStart", "Service period starts", invoice.billingPeriodStart], ["billingPeriodEnd", "Service period ends", invoice.billingPeriodEnd],
+    ["serviceDate", "Actual completion or delivery date", invoice.serviceDate], ["advancePaymentDate", "Advance payment received on", invoice.advancePaymentDate],
+    ["billingPeriodStart", "Billing period starts", invoice.billingPeriodStart], ["billingPeriodEnd", "Billing period ends", invoice.billingPeriodEnd],
   ] as const;
   return <section className="bf-card p-5 space-y-4" id="invoice-review">
     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -139,7 +144,7 @@ export function DraftCompliancePanel({ invoice, issuers, findings, installment }
       </div>
     </div>
     {confirmIssue && <div className="space-y-3 rounded-lg border border-border p-3" role="group" aria-label="Confirm invoice issuance">
-      <p className="text-sm">Issue this invoice for {payable(invoice.total)} and assign its permanent invoice number?</p>
+      <p className="text-sm">Issue this invoice for {payable(invoice.total)}? BillFlow replaces the draft reference with the next legal number{nextInvoiceNumber && ` (currently ${nextInvoiceNumber})`}.</p>
       <div className="flex flex-wrap gap-3">
         <button type="button" className="bf-button-primary" disabled={busy || codes.size > 0} onClick={issue}>Confirm issuance</button>
         <button type="button" className="bf-link" disabled={busy} onClick={() => setConfirmIssue(false)}>Continue reviewing</button>
@@ -160,15 +165,17 @@ export function DraftCompliancePanel({ invoice, issuers, findings, installment }
         {needsDate && <label className="bf-field">Actual service or delivery date
           <input name="serviceDate" type="date" className="bf-input" max={frenchDate()} required />
         </label>}
+        {needsServiceApproval && <label className="bf-field">Client approval evidence
+          <input name="serviceApprovalEvidence" className="bf-input" minLength={10} maxLength={2000} required />
+        </label>}
         {needsOperation && <label className="bf-field">What are you billing for?
           <select name="operationType" className="bf-select" defaultValue="" required>
             <option value="">Choose one</option><option value="Services">Services</option>
             <option value="Goods">Goods</option><option value="Mixed">Goods and services</option>
           </select>
         </label>}
-        {needsOrder && <label className="bf-field">{codes.has("purchase_order") ? "Customer purchase order number" : "Customer purchase order number, if one was issued"}
-          <input name="purchaseOrder" className="bf-input" maxLength={120} required={codes.has("purchase_order")} />
-          {!codes.has("purchase_order") && <span className="text-xs text-muted-foreground">Leave blank only if the customer issued no order.</span>}
+        {needsOrder && <label className="bf-field">Customer purchase order number
+          <input name="purchaseOrder" className="bf-input" maxLength={120} required />
         </label>}
         {needsIssueDate && <label className="bf-field">Payment deadline for issuance today
           <input name="dueDate" type="date" className="bf-input" min={frenchDate()}
@@ -182,6 +189,9 @@ export function DraftCompliancePanel({ invoice, issuers, findings, installment }
       <summary className="cursor-pointer text-sm font-medium">Edit invoice and billing options</summary>
     <form className="space-y-4 pt-4" onSubmit={save}>
       <div className="grid gap-3 md:grid-cols-3">
+        <label className="bf-field">Draft reference
+          <input name="invoiceNumber" className="bf-input" defaultValue={invoice.invoiceNumber} maxLength={100} required />
+        </label>
         <label className="bf-field">Billing mode<select name="billingMode" className="bf-select" defaultValue={invoice.billingMode ?? "Completed"}>
           <option value="Completed">Completed services</option><option value="RecurringAdvance">Eligible recurring services in advance</option>
           <option value="AdvancePayment">Received advance</option>

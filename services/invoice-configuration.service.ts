@@ -10,6 +10,7 @@ import { ClientSchema, CompanySettingsSchema, ContractInvoiceTermsFields, Issuer
 import { ClientService } from "./client.service";
 import { ContractService } from "./contract.service";
 import { billingClientReadiness } from "./issuer-configuration.service";
+import { reservedReferences } from "./invoice-reference";
 import { auditConfiguration, changedConfigurationFields as changedFields, describeConfigurationChanges,
   type ConfigurationActor as Actor, type ConfigurationFields as Fields } from "./configuration-audit.service";
 
@@ -154,8 +155,9 @@ async function cutoverPlan(tx: Prisma.TransactionClient, actor: Actor, issuerId:
     throw new ConfigurationError("Enter the last verified issue date for the selected sequence.");
   }
   const prefix = issuer.sequencePrefix + "-";
-  const reserved = await tx.invoice.findMany({ where: { status: { not: "Draft" }, invoiceNumber: { startsWith: prefix } },
-    orderBy: { invoiceNumber: "asc" }, select: { invoiceNumber: true, issueDate: true } });
+  const reserved = (await reservedReferences(tx, prefix, { prefix: true, legalOnly: true }))
+    .filter(({ status, source, issuedAt, sequenceNumber }) => status !== "Draft" || source === "Imported" || issuedAt || sequenceNumber !== null)
+    .sort((a, b) => a.invoiceNumber.localeCompare(b.invoiceNumber));
   let minimum = issuer.sequenceNumber;
   for (const invoice of reserved) {
     const suffix = invoice.invoiceNumber.slice(prefix.length);
@@ -167,7 +169,7 @@ async function cutoverPlan(tx: Prisma.TransactionClient, actor: Actor, issuerId:
   }
   if (values.lastNumber < minimum) throw new ConfigurationError(`Enter a last number of at least ${minimum}; the register already reserves that number.`);
   const nextNumber = prefix + String(values.lastNumber + 1).padStart(6, "0");
-  if (await tx.invoice.findUnique({ where: { invoiceNumber: nextNumber }, select: { id: true } })) {
+  if ((await reservedReferences(tx, nextNumber)).length) {
     throw new ConfigurationError("The next legal invoice number is already in use. Review the invoice register before cutover.");
   }
   const before = { sequenceNumber: issuer.sequenceNumber, lastIssueDate: issuer.lastIssueDate && dateKey(issuer.lastIssueDate), approved: false };

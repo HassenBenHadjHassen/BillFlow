@@ -3,9 +3,9 @@ import type { Prisma } from "@prisma/client";
 import type { z } from "zod";
 import { RecurringScheduleFields } from "@/schemas";
 import { auditConfiguration, type ConfigurationActor } from "./configuration-audit.service";
-import { addMonths, addYears, subDays, startOfDay, endOfDay } from "date-fns";
 import { INVOICE_TAX_RATE } from "@/lib/invoice";
 import { dateKey, frenchDate } from "@/lib/invoice-compliance";
+import { addBillingDays } from "@/lib/contract-billing";
 import { InvoiceService } from "./invoice.service";
 import { invoiceTransaction, type InvoiceTransaction } from "./invoice-record";
 
@@ -40,22 +40,15 @@ export class RecurringBillingService {
     periodEnd: Date;
     nextDate: Date;
   } {
-    const periodStart = startOfDay(new Date(currentDate));
-    let nextDate: Date;
-    let periodEnd: Date;
-
-    if (frequency === "Quarterly") {
-      nextDate = startOfDay(addMonths(periodStart, 3));
-      periodEnd = endOfDay(subDays(nextDate, 1));
-    } else if (frequency === "Yearly") {
-      nextDate = startOfDay(addYears(periodStart, 1));
-      periodEnd = endOfDay(subDays(nextDate, 1));
-    } else {
-      // Default: Monthly
-      nextDate = startOfDay(addMonths(periodStart, 1));
-      periodEnd = endOfDay(subDays(nextDate, 1));
+    const periodStart = new Date(dateKey(currentDate));
+    const nextDate = new Date(periodStart);
+    if (frequency === "Weekly") nextDate.setUTCDate(nextDate.getUTCDate() + 7);
+    else {
+      const months = frequency === "Quarterly" ? 3 : frequency === "Yearly" ? 12 : 1;
+      const lastDay = new Date(Date.UTC(periodStart.getUTCFullYear(), periodStart.getUTCMonth() + months + 1, 0));
+      nextDate.setUTCMonth(periodStart.getUTCMonth() + months, Math.min(periodStart.getUTCDate(), lastDay.getUTCDate()));
     }
-
+    const periodEnd = new Date(nextDate.getTime() - 1);
     return { periodStart, periodEnd, nextDate };
   }
 
@@ -114,9 +107,9 @@ export class RecurringBillingService {
       return { generated: false, reason: `Contract is not Active (current status: ${contract.status})` };
     }
 
-    const now = new Date();
+    const now = frenchDate();
     // Verify due date unless forced
-    if (!force && new Date(config.nextInvoiceDate) > now) {
+    if (!force && dateKey(config.nextInvoiceDate) > now) {
       return { generated: false, reason: "Invoice is not yet due" };
     }
 
@@ -146,13 +139,15 @@ export class RecurringBillingService {
         where: {
           contractId: contract.id,
           correctionRootId: null,
+          isArchived: false,
+          status: { notIn: ["Cancelled", "Superseded"] },
           billingPeriodStart: {
-            gte: startOfDay(periodStart),
-            lte: endOfDay(periodStart),
+            gte: periodStart,
+            lt: new Date(addBillingDays(dateKey(periodStart), 1)),
           },
           billingPeriodEnd: {
-            gte: startOfDay(periodEnd),
-            lte: endOfDay(periodEnd),
+            gte: new Date(dateKey(periodEnd)),
+            lt: nextDate,
           },
         },
       });
@@ -167,17 +162,13 @@ export class RecurringBillingService {
       }
       if (!claimed.count) return { generated: false, reason: "The billing schedule changed. Reload before generating another draft." };
 
-      const issueDate = [frenchDate(now), dateKey(periodEnd)].sort()[1];
-      const dueDate = new Date(issueDate);
-      dueDate.setUTCDate(dueDate.getUTCDate() + contract.paymentTerms);
-
-      // Create the invoice
+      const issueDate = now;
       const invoice = await InvoiceService.createInvoice({
         clientId: contract.clientId,
         contractId: contract.id,
         issuerId: contract.issuerId,
         issueDate,
-        dueDate: dueDate.toISOString(),
+        dueDate: addBillingDays(issueDate, contract.paymentTerms),
         currency: config.currency,
         billingPeriodStart: periodStart.toISOString(),
         billingPeriodEnd: periodEnd.toISOString(),
@@ -213,13 +204,13 @@ export class RecurringBillingService {
     skipped: number;
     results: Array<{ contractTitle: string; result: RecurringGenerationResult }>;
   }> {
-    const now = new Date();
+    const tomorrow = new Date(addBillingDays(frenchDate(), 1));
     const dueConfigs = await db.recurringBilling.findMany({
       where: {
         active: true,
         ...(automatic && { automaticDrafts: true }),
         nextInvoiceDate: {
-          lte: endOfDay(now),
+          lt: tomorrow,
         },
         contract: {
           status: "Active",

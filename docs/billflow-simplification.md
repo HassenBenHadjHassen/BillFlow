@@ -1,5 +1,7 @@
 # BillFlow simplification
 
+The [invoice workflow audit](invoice-workflow-audit.md) documents the current invoice lifecycle, MCP catalog, and reference-index upgrade.
+
 ## What changed
 
 The invoice builder introduced in the earlier UI refresh centered on the client, contract and amounts. Later legal issuer, compliance and installment changes added valid controls, but put them in the invoice form or a large editor. The preview also resolved defaults independently of invoice creation. The dashboard and MCP already shared issuance, payments, corrections and PDF generation, so those services remain the entry points.

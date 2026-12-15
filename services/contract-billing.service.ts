@@ -12,6 +12,14 @@ import { paymentRequestSummary, requestReceipts, type PaymentRequestSnapshot } f
 type PlannedContract = Pick<NonNullable<InvoiceRecord["contract"]>, "id" | "currency" | "recurringInvoiceTerms" |
   "startDate" | "endDate" | "status" | "isArchived" | "paymentTerms">;
 
+function hasSeparateBillingSnapshot(snapshot: string | null) {
+  try {
+    return snapshot !== null && JSON.parse(snapshot)?.billing?.allocatesInstallment === false;
+  } catch {
+    return false;
+  }
+}
+
 export async function installmentPlan(tx: Prisma.TransactionClient, contract: PlannedContract, day: string, excludeId?: string) {
   const terms = readRecurringTerms(contract.recurringInvoiceTerms);
   const period = terms && recurringPeriod(terms, day);
@@ -28,7 +36,7 @@ export async function installmentPlan(tx: Prisma.TransactionClient, contract: Pl
         { installmentReview: { periodStart: new Date(period.start) } },
       ],
     },
-    select: { id: true, invoiceNumber: true, currency: true, subtotal: true, installmentSlot: true, installmentTreatment: true,
+    select: { id: true, invoiceNumber: true, currency: true, subtotal: true, installmentSlot: true, installmentTreatment: true, legalSnapshot: true,
       billingPeriodStart: true, billingPeriodEnd: true, advanceInvoice: { select: { subtotal: true } },
       installmentReview: { select: { slot: true, amount: true, periodStart: true } },
       correctionRoot: { select: { installmentReview: { select: { slot: true, amount: true, periodStart: true } } } },
@@ -38,7 +46,7 @@ export async function installmentPlan(tx: Prisma.TransactionClient, contract: Pl
     .filter(({ installmentReview }) => !installmentReview || dateKey(installmentReview.periodStart) === period.start);
   const reviewed = (invoice: typeof invoices[number]) => invoice.installmentReview && invoice.currency === contract.currency &&
     dateKey(invoice.installmentReview.periodStart) === period.start;
-  const legacyToReview = invoices.filter((invoice) => !reviewed(invoice) && (!invoice.items.length ||
+  const legacyToReview = invoices.filter((invoice) => !reviewed(invoice) && !hasSeparateBillingSnapshot(invoice.legalSnapshot) && (!invoice.items.length ||
     invoice.items.some((item) => !item.billingCategory) ||
     (invoice.installmentSlot !== null && (invoice.currency !== contract.currency ||
       dateKey(invoice.billingPeriodStart) !== period.start || dateKey(invoice.billingPeriodEnd) !== period.end ||
@@ -128,7 +136,7 @@ export async function billingFindings(tx: Prisma.TransactionClient, invoice: Inv
   const supplementary = items.filter(({ billingCategory }) => billingCategory && billingCategory !== "Installment");
   const scheduled = invoice.installmentSlot != null || installments.length > 0;
   const amounts = billingAmounts(items);
-  if (terms && items.some(({ billingCategory }) => !billingCategory)) {
+  if (scheduled && items.some(({ billingCategory }) => !billingCategory)) {
     add("unclassified_charge", "Classify each line when billing against reviewed recurring contract terms.");
   }
   const schedule = contract && scheduled && start ? await installmentPlan(tx, contract, start, replacingId ?? invoice.id) : null;
@@ -141,15 +149,16 @@ export async function billingFindings(tx: Prisma.TransactionClient, invoice: Inv
     where: { activeInstallmentKey: installmentKey(contract.id, start, slot.slot) }, include: { receipts: requestReceipts },
   }) : null;
   if (Boolean(start) !== Boolean(end) || (start && end < start)) add("service_period", "Enter both dates of the billing period in order.");
-  if (service > issueDay || advance > issueDay) add("future_service", "Use the actual service completion or receipt date on or before issuance.");
-  if (terms?.requireServiceApproval && (scheduled || items.some(({ billingCategory }) => !billingCategory)) && !invoice.serviceApprovalEvidence) {
-    add("service_approval", "Record the client’s required service approval and validation evidence.", "Review");
+  if (service > issueDay || advance > issueDay || items.some(({ performanceDate }) => dateKey(performanceDate) > issueDay)) {
+    add("future_service", "Use the actual completion, delivery, expense or receipt date on or before issuance.");
   }
   if (mode === "Completed") {
     if (advance) add("advance_mode", "Choose the received advance mode and link the actual receipt before invoicing an advance.");
-    if ((scheduled || items.some(({ billingCategory }) => !billingCategory) || !items.length) &&
-        ((!service && !(start && end)) || Boolean(end && end > issueDay))) {
-      add("service_date", "Record actual service completion or wait until the covered service period ends. Use a contractual payment request if permitted.");
+    if (!service && !(items.length && items.every(({ performanceDate }) => dateKey(performanceDate)))) {
+      add("service_date", "Enter when the billed services were completed or goods delivered. Use the actual date on each line if they differ.");
+    }
+    if (terms?.requireServiceApproval && scheduled && !invoice.serviceApprovalEvidence?.trim()) {
+      add("service_approval", "Record the client approval required by the contract for this installment.", "Review");
     }
   } else if (mode === "RecurringAdvance") {
     if (terms?.billingMode !== "RecurringAdvance" || !terms.advanceEligibilityEvidence ||
@@ -203,26 +212,25 @@ export async function billingFindings(tx: Prisma.TransactionClient, invoice: Inv
         add("installment_approval", "Confirm a one-time adjustment or partial billing and record the client’s approval.", "Review");
       }
     }
-    if (!terms && items.some(({ billingCategory }) => !billingCategory)) add("unclassified_charge", "Classify each line billed alongside the installment.");
   }
   if (request?.invoiceId === invoice.id && mode !== "AdvancePayment") {
     add("advance_reconciliation", request.receipts.length
       ? "Issue this draft as a received advance to reconcile its recorded receipts."
       : "Cancel the unpaid contractual payment request before issuing this invoice, or record the receipts to issue it as a received advance.");
   }
-  if (supplementary.length && terms && !terms.allowAdditionalCharges) {
-    add("additional_charge_terms", "The reviewed contract terms require a separate agreement for additional charges.", "Review");
+  if (terms && !terms.allowAdditionalCharges && supplementary.some(({ approvalEvidence }) => !approvalEvidence?.trim())) {
+    add("additional_charge_terms", "The contract requires separate agreement for supplementary charges. Record that approval on each additional line.", "Review");
   }
   for (const [index, item] of items.entries()) {
     if (item.billingCategory && item.billingCategory !== "Installment") {
       const performed = dateKey(item.performanceDate);
-      if (!performed || performed > issueDay || !item.approvalEvidence) {
-        add("supplementary_evidence", `Line ${index + 1} needs its actual service or expense date and supporting client approval.`, "Review");
+      if ((!performed && !(mode === "Completed" && service)) || (!item.approvalEvidence && !invoice.serviceApprovalEvidence)) {
+        add("supplementary_evidence", `Record the actual date and approval for line ${index + 1} on the line or with the invoice’s completion and approval details.`, "Review");
       }
     }
   }
   if (scheduled && contract && dateKey(invoice.dueDate) !== addBillingDays(issueDay, contract.paymentTerms)) {
-    add("contract_due_date", "Review the deadline based on the actual issue date and the agreed contract payment terms.");
+    add("contract_due_date", `The deadline differs from the contract default (${addBillingDays(issueDay, contract.paymentTerms)}). Verify that the chosen date matches the agreed terms and legal limits.`, "Warning");
   }
   if (invoice.advanceInvoiceId) {
     const gross = calculateInvoiceTotals(items);

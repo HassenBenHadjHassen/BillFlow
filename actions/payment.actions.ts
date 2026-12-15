@@ -4,16 +4,20 @@ import { requireAuth } from "@/lib/auth";
 import { PaymentSchema, UpdatePaymentDateSchema } from "@/schemas";
 import { PaymentService } from "@/services/payment.service";
 import { revalidatePath } from "next/cache";
+import { runMutation } from "@/lib/mcp/mutations";
 
-export async function recordPaymentAction(formData: unknown) {
-  await requireAuth();
+export async function recordPaymentAction(formData: unknown, requestId?: string) {
+  const user = await requireAuth();
   const parse = PaymentSchema.safeParse(formData);
   if (!parse.success) {
     return { success: false, error: parse.error.errors[0]?.message || "Validation failed" };
   }
 
   try {
-    const payment = await PaymentService.recordPayment(parse.data);
+    if (requestId && !/^[a-f0-9-]{36}$/i.test(requestId)) return { success: false, error: "Reload the payment form and try again." };
+    const payment = requestId
+      ? await runMutation("dashboard_record_payment", `${user.id}:${requestId}`, parse.data, ({ tx }) => PaymentService.recordPayment(parse.data, tx))
+      : await PaymentService.recordPayment(parse.data);
     revalidatePath(`/invoices/${parse.data.invoiceId}`);
     revalidatePath("/invoices");
     revalidatePath("/payments");

@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { recordPaymentAction } from "@/actions/payment.actions";
 import { useToast } from "@/components/ui/toast";
-import { format } from "date-fns";
+import { frenchDate } from "@/lib/invoice-compliance";
 
 interface PaymentFormDialogProps {
   open: boolean;
@@ -30,9 +30,11 @@ export function PaymentFormDialog({
   const { toast } = useToast();
   const [isLoading, setIsLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const submitting = React.useRef(false);
+  const pendingRequest = React.useRef<{ input: string; id: string } | null>(null);
 
   const [amount, setAmount] = React.useState<number | string>(defaultAmount);
-  const [paymentDate, setPaymentDate] = React.useState(format(new Date(), "yyyy-MM-dd"));
+  const [paymentDate, setPaymentDate] = React.useState(() => frenchDate());
   const [paymentMethod, setPaymentMethod] = React.useState<"BankTransfer" | "Cash" | "Card" | "PayPal" | "Other">("BankTransfer");
   const [reference, setReference] = React.useState("");
   const [notes, setNotes] = React.useState("");
@@ -40,13 +42,15 @@ export function PaymentFormDialog({
   React.useEffect(() => {
     if (open) {
       setAmount(defaultAmount);
-      setPaymentDate(format(new Date(), "yyyy-MM-dd"));
+      setPaymentDate(frenchDate());
       setError(null);
     }
   }, [open, defaultAmount]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting.current) return;
+    submitting.current = true;
     setIsLoading(true);
     setError(null);
 
@@ -60,8 +64,11 @@ export function PaymentFormDialog({
     };
 
     try {
-      const res = await recordPaymentAction(payload);
+      const input = JSON.stringify(payload);
+      if (pendingRequest.current?.input !== input) pendingRequest.current = { input, id: crypto.randomUUID() };
+      const res = await recordPaymentAction(payload, pendingRequest.current.id);
       if (res.success) {
+        pendingRequest.current = null;
         toast({
           title: "Payment Recorded",
           description: `Payment of ${amount} ${currency} applied to ${invoiceNumber}.`,
@@ -75,6 +82,7 @@ export function PaymentFormDialog({
     } catch {
       setError("An unexpected error occurred while recording payment.");
     } finally {
+      submitting.current = false;
       setIsLoading(false);
     }
   };

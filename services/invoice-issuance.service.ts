@@ -1,6 +1,7 @@
 import { InvoiceComplianceError, frenchDate } from "@/lib/invoice-compliance";
 import { invoiceInclude, invoiceTransaction, isDraft, persistInvoicePdf, prepareInvoiceDocument, type InvoiceRecord, type InvoiceTransaction } from "./invoice-record";
 import { requestReceipts } from "./payment-request.service";
+import { reservedReferences } from "./invoice-reference";
 
 export class InvoiceIssuanceService {
   static async issue(id: string, transaction?: InvoiceTransaction) {
@@ -28,7 +29,7 @@ export class InvoiceIssuanceService {
     if (!updated.count) throw new Error("The issue date precedes the last invoice in this issuer's sequence.");
     const { sequenceNumber, sequencePrefix } = await tx.invoiceIssuer.findUniqueOrThrow({ where: { id: issuerId } });
     const invoiceNumber = `${sequencePrefix}-${String(sequenceNumber).padStart(6, "0")}`;
-    if (await tx.invoice.findUnique({ where: { invoiceNumber } })) {
+    if ((await reservedReferences(tx, invoiceNumber, { excludeId: record.id })).length) {
       throw new Error("The next legal invoice number already exists. Review the numbering cutover.");
     }
     const data = document.data;
@@ -56,6 +57,7 @@ export class InvoiceIssuanceService {
           version: 1, issuerId, vatTreatment: document.vatTreatment, clientType: document.clientType,
           payment: document.payment, pdf: data, pdfSha256: pdf.sha256,
           billing: { mode: record.billingMode, installmentSlot: record.installmentSlot, installmentTreatment: record.installmentTreatment,
+            allocatesInstallment: record.installmentSlot !== null,
             installmentEvidence: record.installmentEvidence, serviceApprovalEvidence: record.serviceApprovalEvidence,
             contractTerms: record.installmentSlot ? record.contract?.recurringInvoiceTerms : undefined,
             items: record.items.map(({ billingCategory, performanceDate, approvalEvidence }) => ({ billingCategory, performanceDate, approvalEvidence })) },

@@ -13,9 +13,11 @@ import { StorageService } from "./storage.service";
 import type { Prisma } from "@prisma/client";
 import { auditConfiguration, type ConfigurationActor } from "./configuration-audit.service";
 import { advanceReconciliation, cancelContractPaymentRequest, paymentRequestSummary, requestReceipts } from "./payment-request.service";
+import { requireAvailableReference, reservedReferences } from "./invoice-reference";
+import { PaymentService } from "./payment.service";
 
 const trashSelect = {
-  id: true, invoiceNumber: true, status: true, isArchived: true, clientId: true, contractId: true, issuedAt: true,
+  id: true, invoiceNumber: true, status: true, isArchived: true, clientId: true, contractId: true, issuedAt: true, source: true,
   installmentSlot: true, billingPeriodStart: true, updatedAt: true, total: true, currency: true,
   client: { select: { companyName: true } },
   paymentRequests: { where: { status: { not: "Cancelled" } }, include: { receipts: { orderBy: [{ receivedOn: "asc" }, { id: "asc" }] } } },
@@ -185,7 +187,7 @@ export class InvoiceService {
   static async saveInvoiceWithFile(
     data: SaveInvoiceInput,
     file?: { buffer: Buffer; fileName: string; mimeType: string } | null,
-    options?: { markAsPaid?: boolean; paymentDate?: string; paymentMethod?: string }
+    options?: { markAsPaid?: boolean; paymentDate?: string; paymentMethod?: string; transaction?: InvoiceTransaction }
   ) {
     const issueDate = new Date(data.issueDate);
     const dueDate = new Date(data.dueDate);
@@ -196,14 +198,8 @@ export class InvoiceService {
     if (!Number.isFinite(issueDate.getTime()) || !Number.isFinite(dueDate.getTime()) || dueDate < issueDate ||
         total !== roundMoney(subtotal + taxAmount)) throw new Error("Review the original dates and invoice totals before importing.");
 
-    return invoiceTransaction(async ({ tx, trackFile }) => {
-      // 1. Check if invoice number is unique
-      const existing = await tx.invoice.findUnique({
-        where: { invoiceNumber: data.invoiceNumber },
-      });
-      if (existing) {
-        throw new Error(`An invoice with number '${data.invoiceNumber}' already exists.`);
-      }
+    const save = async ({ tx, trackFile }: InvoiceTransaction) => {
+      await requireAvailableReference(tx, data.invoiceNumber);
 
       // 2. Upload file to local storage if provided
       let pdfUrl: string | null = null;
@@ -238,7 +234,7 @@ export class InvoiceService {
       const chosenPaymentDate = options?.paymentDate
         ? new Date(options.paymentDate)
         : (data.paymentDate ? new Date(data.paymentDate) : null);
-      if (initialStatus === "Paid" && (!chosenPaymentDate || !Number.isFinite(chosenPaymentDate.getTime()))) {
+      if (initialStatus === "Paid" && (!dateKey(chosenPaymentDate) || dateKey(chosenPaymentDate) > frenchDate())) {
         throw new Error("Enter the date of the payment you received.");
       }
       if (!await tx.client.findFirst({ where: { id: data.clientId, isArchived: false } })) throw new Error("Choose an active client.");
@@ -304,30 +300,6 @@ export class InvoiceService {
         });
       }
 
-      // 7. If linked to a contract with recurring billing, advance the next invoice date
-      if (invoice.contractId) {
-        const recurring = await tx.recurringBilling.findUnique({
-          where: { contractId: invoice.contractId },
-        });
-        if (recurring && recurring.active) {
-          const nextDate = new Date(recurring.nextInvoiceDate);
-          if (recurring.frequency === "Monthly") {
-            nextDate.setMonth(nextDate.getMonth() + 1);
-          } else if (recurring.frequency === "Quarterly") {
-            nextDate.setMonth(nextDate.getMonth() + 3);
-          } else if (recurring.frequency === "Yearly") {
-            nextDate.setFullYear(nextDate.getFullYear() + 1);
-          }
-          await tx.recurringBilling.update({
-            where: { id: recurring.id },
-            data: {
-              lastInvoiceDate: issueDate,
-              nextInvoiceDate: nextDate,
-            },
-          });
-        }
-      }
-
       const paid = initialStatus === "Paid" ? total : 0;
       const paymentCalc = calculateInvoicePaymentStatus(
         invoice.total,
@@ -342,7 +314,8 @@ export class InvoiceService {
         remainingBalance: paymentCalc.remainingBalance,
         computedStatus: paymentCalc.status,
       };
-    });
+    };
+    return options?.transaction ? save(options.transaction) : invoiceTransaction(save);
   }
 
   /**
@@ -444,12 +417,7 @@ export class InvoiceService {
    * Also synchronizes the invoice's payments ledger so reports and dashboard reflect the correct cash flow date.
    */
   static async updatePaymentDate(invoiceId: string, paymentDateInput: string | Date) {
-    const paymentDate = new Date(paymentDateInput);
-    if (isNaN(paymentDate.getTime())) {
-      throw new Error("Invalid payment date");
-    }
-
-    return db.$transaction(async (tx) => {
+    return invoiceTransaction(async ({ tx }) => {
       const invoice = await tx.invoice.findUnique({
         where: { id: invoiceId },
         include: { payments: { orderBy: { paymentDate: "desc" } } },
@@ -457,19 +425,14 @@ export class InvoiceService {
 
       if (!invoice) throw new Error("Invoice not found");
       if (invoice.billingMode === "AdvancePayment") throw new Error("Review the linked contractual advance before changing its reconciled receipt.");
-      if (["Draft", "Cancelled", "Superseded"].includes(invoice.status) || invoice.kind !== "Invoice" || !invoice.payments.length) {
+      if (invoice.isArchived || ["Draft", "Cancelled", "Superseded"].includes(invoice.status) || invoice.kind !== "Invoice" || !invoice.payments.length) {
         throw new Error("Choose an issued invoice with a recorded payment.");
       }
 
-      // 1. If invoice has payments, update the latest payment's date
-      await tx.payment.update({ where: { id: invoice.payments[0].id }, data: { paymentDate } });
+      await PaymentService.updatePaymentDate(invoice.payments[0].id, paymentDateInput, tx);
 
-      // 2. Update invoice's paymentDate and ensure status is Paid
-      const updated = await tx.invoice.update({
+      const updated = await tx.invoice.findUniqueOrThrow({
         where: { id: invoiceId },
-        data: {
-          paymentDate,
-        },
         include: {
           client: true,
           contract: true,
@@ -505,13 +468,18 @@ export class InvoiceService {
       const dueDate = new Date(data.dueDate ?? addBillingDays(dateKey(issueDate), defaults.paymentTerms.value ?? 30));
       const baseNumber = data.invoiceNumber || formatInvoiceNumber(client.companyName, issueDate);
       let invoiceNumber = baseNumber;
-      const matches = await tx.invoice.findMany({ where: { invoiceNumber: { startsWith: baseNumber } }, select: { invoiceNumber: true } });
-      const usedNumbers = new Set(matches.map((match) => match.invoiceNumber));
-      if (data.invoiceNumber && usedNumbers.has(invoiceNumber)) throw new Error("An invoice with this reference already exists.");
-      for (let suffix = 2; usedNumbers.has(invoiceNumber); suffix++) invoiceNumber = baseNumber + "-" + suffix;
+      if (data.invoiceNumber) {
+        await requireAvailableReference(tx, invoiceNumber);
+      } else {
+        const matches = await reservedReferences(tx, baseNumber, { prefix: true });
+        const usedNumbers = new Set(matches.map((match) => match.invoiceNumber));
+        for (let suffix = 2; usedNumbers.has(invoiceNumber); suffix++) invoiceNumber = baseNumber + "-" + suffix;
+      }
       const legal = legalFields(data);
       if (data.advanceInvoiceId) throw new Error("Choose an existing completed-service draft before linking an advance for final reconciliation.");
-      if (data.installmentSlot && data.billingMode == null) legal.billingMode = readRecurringTerms(contract?.recurringInvoiceTerms)?.billingMode ?? null;
+      if (data.installmentSlot && data.billingMode == null && !data.serviceDate) {
+        legal.billingMode = readRecurringTerms(contract?.recurringInvoiceTerms)?.billingMode ?? null;
+      }
       legal.vatTreatment ??= defaults.vatTreatment.value;
       if (legal.vatTreatment === "Exempt") legal.vatNotice ??= defaults.vatNotice.value;
       legal.paymentMethod = data.paymentMethod ?? defaults.paymentMethod.value;
@@ -565,7 +533,7 @@ export class InvoiceService {
       if (historicalDraft) throw new Error(`Choose existing draft ${historicalDraft.invoiceNumber} and classify its installment before preparing another one.`);
       return this.createInvoice(InvoiceSchema.parse({
         ...input.changes, contractId: contract.id, clientId: contract.clientId,
-        issueDate: input.changes?.issueDate ?? frenchDate(), billingMode: plan.terms.billingMode,
+        issueDate: input.changes?.issueDate ?? frenchDate(), billingMode: input.changes?.serviceDate ? "Completed" : plan.terms.billingMode,
         billingPeriodStart: plan.start, billingPeriodEnd: plan.end, installmentSlot: slot.slot, operationType: "Services",
         items: [{ description: `${contract.title} — échéance ${slot.slot} (${plan.start} – ${plan.end})`, quantity: 1,
           unitPrice: slot.remaining, billingCategory: "Installment" }, ...input.additionalItems ?? []],
@@ -584,23 +552,32 @@ export class InvoiceService {
     // Preview reads can run alongside SQLite writers. Issuance revalidates in its write transaction.
     const invoice = await db.invoice.findUniqueOrThrow({ where: { id }, include: invoiceInclude });
     if (!isDraft(invoice) || invoice.isArchived) throw new Error("Choose an active draft. Use the historical audit for issued invoices.");
-    const { findings } = await prepareInvoiceDocument(db, invoice, frenchDate());
-    return { invoice, findings };
+    const { findings, nextInvoiceNumber } = await prepareInvoiceDocument(db, invoice, frenchDate());
+    return { invoice, findings, nextInvoiceNumber };
   }
 
   static async draftFindings(id: string) {
     return (await this.previewDraft(id)).findings;
   }
 
-  static async updateDraft(id: string, patch: Partial<InvoiceInput>, transaction?: InvoiceTransaction) {
+  static async updateDraft(id: string, patch: Partial<InvoiceInput>, transaction?: InvoiceTransaction, actor?: ConfigurationActor) {
     const update = async (context: InvoiceTransaction) => {
       const { tx } = context;
       const current = await tx.invoice.findUnique({ where: { id }, include: invoiceInclude });
+      const delivery = current && await tx.mcpOperation.findUnique({ where: { id: operationId("send_invoice", id) } });
+      if (delivery) throw new BillFlowActionError("This invoice has been emailed or its delivery is being checked. Review its original and delivery record.");
       if (!current || current.isArchived || !isDraft(current)) throw new Error("Choose an active draft invoice without recorded payments.");
-      const delivery = await tx.mcpOperation.findUnique({ where: { id: operationId("send_invoice", id) } });
-      if (delivery) throw new Error("Review attempted delivery of this draft before editing it.");
+      if (patch.invoiceNumber && patch.invoiceNumber !== current.invoiceNumber) await requireAvailableReference(tx, patch.invoiceNumber, id);
+      const parties = await resolveInvoiceContext(tx, {
+        clientId: patch.clientId ?? current.clientId,
+        contractId: patch.contractId === undefined ? current.contractId : patch.contractId,
+        issuerId: patch.issuerId === null ? undefined : patch.issuerId ?? current.issuerId ?? undefined,
+      });
+      const { client, contract, issuer } = parties;
+      const defaults = effectiveBilling(parties);
+      const deadlineDays = defaults.paymentTerms.value ?? 30;
       const resetDue = patch.issueDate && patch.dueDate === undefined && dateKey(patch.issueDate) !== dateKey(current.issueDate) &&
-        current.contract?.id === (patch.contractId === undefined ? current.contractId : patch.contractId) && current.contract;
+        dateKey(current.dueDate) === addBillingDays(dateKey(current.issueDate), deadlineDays);
       const data = InvoiceSchema.parse({
         ...current,
         issueDate: current.issueDate.toISOString(), dueDate: current.dueDate.toISOString(),
@@ -608,11 +585,8 @@ export class InvoiceService {
         serviceDate: current.serviceDate?.toISOString() ?? null, advancePaymentDate: current.advancePaymentDate?.toISOString() ?? null,
         items: current.items.map((item) => ({ ...item, performanceDate: item.performanceDate?.toISOString() ?? null })),
         ...patch,
-        ...(resetDue && { dueDate: addBillingDays(dateKey(patch.issueDate), resetDue.paymentTerms) }),
+        ...(resetDue && { dueDate: addBillingDays(dateKey(patch.issueDate), deadlineDays) }),
       });
-      const parties = await resolveInvoiceContext(tx, { ...data, issuerId: patch.issuerId === null ? undefined : data.issuerId });
-      const { client, contract, issuer } = parties;
-      const defaults = effectiveBilling(parties);
       const legal = legalFields(data);
       const request = await tx.contractPaymentRequest.findFirst({ where: { invoiceId: id, status: { not: "Cancelled" } }, include: { receipts: requestReceipts } });
       if (request && (current.clientId !== client.id || current.contractId !== (contract?.id ?? null) ||
@@ -645,6 +619,10 @@ export class InvoiceService {
         },
         include: invoiceInclude,
       });
+      if (actor && invoice.invoiceNumber !== current.invoiceNumber) {
+        await auditConfiguration(tx, actor, "rename_invoice_draft", id,
+          { invoiceNumber: current.invoiceNumber }, { invoiceNumber: invoice.invoiceNumber });
+      }
       return this.saveDraftDocument(invoice, context);
     };
     return transaction ? update(transaction) : invoiceTransaction(update);
@@ -698,14 +676,16 @@ export class InvoiceService {
     return transaction ? remove(transaction) : invoiceTransaction(remove);
   }
 
-  static async setInvoiceTrash(id: string, inTrash: boolean, actor: ConfigurationActor, transaction?: InvoiceTransaction) {
-    const change = async ({ tx }: InvoiceTransaction) => {
+  static async setInvoiceTrash(id: string, inTrash: boolean, actor: ConfigurationActor, transaction?: InvoiceTransaction, restoreReference?: string) {
+    const change = async (context: InvoiceTransaction) => {
+      const { tx } = context;
       const invoice = await tx.invoice.findUnique({ where: { id }, select: trashSelect });
       if (!invoice) throw new BillFlowActionError("Choose an existing invoice.");
       if (!inTrash && invoice.status !== "Cancelled" && !isDraft(invoice)) {
         throw new BillFlowActionError("Choose an unissued draft or a cancelled invoice.");
       }
       if (invoice.isArchived === inTrash) return invoice;
+      if (restoreReference && (inTrash || !isDraft(invoice))) throw new BillFlowActionError("Only an unissued draft can be renamed during restoration.");
       if (inTrash) {
         const { blocker, cancelPaymentRequest } = describeDeletion(invoice);
         if (blocker) throw new BillFlowActionError(blocker);
@@ -717,10 +697,15 @@ export class InvoiceService {
           select: { id: true } })) {
         throw new BillFlowActionError("An active draft already exists for this installment. Review it before restoring this draft.");
       }
-      await tx.invoice.update({ where: { id }, data: { isArchived: inTrash } });
+      const nextReference = restoreReference ?? invoice.invoiceNumber;
+      if (!inTrash && isDraft(invoice)) await requireAvailableReference(tx, nextReference, id);
+      const renamed = nextReference !== invoice.invoiceNumber;
+      const updated = await tx.invoice.update({ where: { id }, include: invoiceInclude,
+        data: { isArchived: inTrash, ...(renamed && { invoiceNumber: nextReference, draftReference: nextReference }) } });
+      if (renamed) await this.saveDraftDocument(updated, context);
       await auditConfiguration(tx, actor, inTrash ? "move_invoice_to_trash" : "restore_invoice", id,
-        { isArchived: invoice.isArchived }, { isArchived: inTrash });
-      return { ...invoice, isArchived: inTrash };
+        { isArchived: invoice.isArchived, invoiceNumber: invoice.invoiceNumber }, { isArchived: inTrash, invoiceNumber: nextReference });
+      return { ...invoice, invoiceNumber: nextReference, isArchived: inTrash };
     };
     return transaction ? change(transaction) : invoiceTransaction(change);
   }

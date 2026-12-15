@@ -7,8 +7,8 @@ import { getSession } from "@/lib/auth";
 export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   if (!await getSession()) return Response.json({ error: "Unauthorized" }, { status: 401 });
   try {
-    const findings = await InvoiceService.draftFindings((await params).id);
-    return Response.json({ findings }, { headers: { "Cache-Control": "private, no-store" } });
+    const { findings, nextInvoiceNumber } = await InvoiceService.previewDraft((await params).id);
+    return Response.json({ findings, nextInvoiceNumber }, { headers: { "Cache-Control": "private, no-store" } });
   } catch {
     return Response.json({ error: "Choose an active draft." }, { status: 404 });
   }

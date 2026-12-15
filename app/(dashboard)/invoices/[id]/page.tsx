@@ -11,6 +11,7 @@ import { getInstallmentPlan } from "@/services/contract-billing.service";
 import { dateKey } from "@/lib/invoice-compliance";
 import { previewInvoiceReminder } from "@/services/invoice-notification.service";
 import { advanceReconciliation, paymentRequestSummary, requestReceipts } from "@/services/payment-request.service";
+import { isDraft } from "@/services/invoice-record";
 
 export const dynamic = "force-dynamic";
 
@@ -27,12 +28,12 @@ export default async function InvoiceDetailPage({
     notFound();
   }
 
-  const draft = invoice.status === "Draft" && !invoice.issuedAt && !invoice.isArchived && !invoice.payments.length;
+  const draft = isDraft({ ...invoice, _count: { payments: invoice.payments.length } }) && !invoice.isArchived;
   const canCorrect = !invoice.isArchived && !["Draft", "Cancelled", "Superseded"].includes(invoice.status) && invoice.kind !== "CreditNote";
-  const [availableContracts, issuers, findings, history, candidates, requests, plan, reminder] = await Promise.all([
+  const [availableContracts, issuers, preview, history, candidates, requests, plan, reminder] = await Promise.all([
     draft ? ContractService.getContracts(invoice.clientId) : [],
     draft ? db.invoiceIssuer.findMany({ where: { isArchived: false }, select: { id: true, legalName: true }, orderBy: { legalName: "asc" } }) : [],
-    draft ? InvoiceService.draftFindings(id) : [],
+    draft ? InvoiceService.previewDraft(id) : null,
     draft ? [] : InvoiceCorrectionService.history(id),
     canCorrect ? db.invoice.findMany({
       where: { status: "Draft", issuedAt: null, isArchived: false, clientId: invoice.clientId, contractId: invoice.contractId, currency: invoice.currency, total: invoice.total },
@@ -51,8 +52,9 @@ export default async function InvoiceDetailPage({
   const snapshot = invoice.legalSnapshot ? (JSON.parse(invoice.legalSnapshot) as { pdf?: InvoicePdfData }).pdf : null;
   const view = snapshot ? { ...invoice, client: { ...invoice.client, ...snapshot.client } } : invoice;
   return <div className="bf-page">
-    <InvoiceDetailClient invoice={view} availableContracts={availableContracts} review={draft &&
-      <DraftCompliancePanel key={invoice.updatedAt.toISOString()} invoice={invoice} issuers={issuers} findings={findings} installment={installment} />} />
+    <InvoiceDetailClient invoice={view} availableContracts={availableContracts} review={preview &&
+      <DraftCompliancePanel key={invoice.updatedAt.toISOString()} invoice={invoice} issuers={issuers}
+        findings={preview.findings} nextInvoiceNumber={preview.nextInvoiceNumber} installment={installment} />} />
     {requests.map((record) => {
       const request = paymentRequestSummary(record);
       return <PaymentRequestPanel key={`${request.id}:${request.status}:${request.amountReceived}`} request={request}

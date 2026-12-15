@@ -84,7 +84,7 @@ export const DocumentClassification = z.object({
 
 export const RecurringScheduleFields = z.object({
   contractId: z.string().min(1).max(120),
-  frequency: z.enum(["Monthly", "Quarterly", "Yearly"]),
+  frequency: z.enum(["Weekly", "Monthly", "Quarterly", "Yearly"]),
   nextInvoiceDate: z.string().date(),
   amount: z.number().finite().positive().max(999_999_999),
   active: z.boolean(),
@@ -136,7 +136,7 @@ export const SaveInvoiceSchema = z.object({
   taxRate: z.coerce.number().finite().min(0).max(100).default(0),
   taxAmount: z.coerce.number().min(0).default(0),
   total: z.coerce.number().min(0, "Total amount must be at least 0"),
-  status: z.enum(["Draft", "Sent", "Paid", "PartiallyPaid", "Overdue", "Cancelled"]).default("Sent"),
+  status: z.enum(["Sent", "Paid", "PartiallyPaid", "Overdue", "Cancelled"]).default("Sent"),
   paymentDate: z.string().optional().nullable(),
   paymentMethod: z.string().optional().nullable(),
   notes: z.string().optional().nullable(),
@@ -220,7 +220,7 @@ export const HistoricalInstallmentFields = z.object({
 export const PaymentSchema = z.object({
   invoiceId: z.string().min(1, "Invoice ID is required"),
   amount: z.coerce.number().min(0.01, "Payment amount must be greater than 0"),
-  paymentDate: z.string().min(1, "Payment date is required"),
+  paymentDate: invoiceDate,
   paymentMethod: z.enum(["BankTransfer", "Cash", "Card", "PayPal", "Other"]).default("BankTransfer"),
   reference: z.string().optional().nullable(),
   notes: z.string().optional().nullable(),
@@ -229,13 +229,13 @@ export type PaymentInput = z.infer<typeof PaymentSchema>;
 
 export const UpdateInvoicePaymentDateSchema = z.object({
   invoiceId: z.string().min(1, "Invoice ID is required"),
-  paymentDate: z.string().min(1, "Payment date is required"),
+  paymentDate: invoiceDate,
 });
 export type UpdateInvoicePaymentDateInput = z.infer<typeof UpdateInvoicePaymentDateSchema>;
 
 export const UpdatePaymentDateSchema = z.object({
   paymentId: z.string().min(1, "Payment ID is required"),
-  paymentDate: z.string().min(1, "Payment date is required"),
+  paymentDate: invoiceDate,
 });
 export type UpdatePaymentDateInput = z.infer<typeof UpdatePaymentDateSchema>;
 

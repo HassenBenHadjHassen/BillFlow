@@ -1,7 +1,7 @@
 "use server";
 
 import { requireAuth } from "@/lib/auth";
-import { InvoiceSchema, SaveInvoiceSchema, UpdateInvoicePaymentDateSchema } from "@/schemas";
+import { InvoiceFields, InvoiceSchema, SaveInvoiceSchema, UpdateInvoicePaymentDateSchema } from "@/schemas";
 import { InvoiceService } from "@/services/invoice.service";
 import { revalidatePath } from "next/cache";
 import { runMutation } from "@/lib/mcp/mutations";
@@ -174,7 +174,7 @@ export async function bulkDeleteInvoicesAction(statuses: string[], previewToken:
 }
 
 export async function setInvoiceTrashAction(id: string, inTrash: boolean,
-  approval?: { previewToken: string; cancelUnpaidRequests: boolean }) {
+  approval?: { previewToken: string; cancelUnpaidRequests: boolean }, restoreReference?: string) {
   const user = await requireAuth();
   if (typeof inTrash !== "boolean") return { success: false, error: "Choose whether to delete or restore this invoice." };
   try {
@@ -183,7 +183,7 @@ export async function setInvoiceTrashAction(id: string, inTrash: boolean,
       ? await InvoiceService.deleteInvoices({ invoiceId: id }, {
         previewToken: approval.previewToken, cancelUnpaidRequests: approval.cancelUnpaidRequests === true,
       }, actor).then(({ moved }) => moved[0])
-      : await InvoiceService.setInvoiceTrash(id, inTrash, actor);
+      : await InvoiceService.setInvoiceTrash(id, inTrash, actor, undefined, InvoiceFields.shape.invoiceNumber.parse(restoreReference));
     revalidatePath(`/invoices/${id}`);
     revalidatePath("/invoices");
     if (invoice) revalidatePath(`/clients/${invoice.clientId}`);

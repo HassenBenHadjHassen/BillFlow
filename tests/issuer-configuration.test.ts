@@ -31,7 +31,7 @@ it("imports verified legacy settings once and regenerates an existing draft with
   const draft = await InvoiceService.createInvoice(input);
   expect(draft).toMatchObject({ issuerId: null, dueDate: new Date("2026-12-22"), total: 500 });
   expect((await InvoiceService.draftFindings(draft.id)).map(({ code }) => code)).toEqual(expect.arrayContaining([
-    "issuer_unknown", "contract_issuer_unknown", "client_type", "purchase_order_applicability",
+    "issuer_unknown", "contract_issuer_unknown", "client_type", "service_date",
   ]));
 
   const settings = { legacySettingsId: legacy.id,
@@ -64,7 +64,7 @@ it("imports verified legacy settings once and regenerates an existing draft with
   expect((await InvoiceService.draftFindings(draft.id)).map(({ code }) => code)).toContain("contract_penalty_review");
   await ContractService.updateContract(contract.id, { issuerId, latePenaltyBasis: "LegalInterest", paymentMethod: "DirectDebit" }, approval);
   const findings = await InvoiceService.draftFindings(draft.id);
-  expect(findings.map(({ code }) => code)).toEqual(expect.arrayContaining(["purchase_order_applicability", "penalty_conflict"]));
+  expect(findings.map(({ code }) => code)).toContain("penalty_conflict");
   expect(findings.map(({ code }) => code)).not.toContain("issuer_unknown");
   await db.client.update({ where: { id: client.id }, data: { purchaseOrderRequired: true } });
   expect((await InvoiceService.draftFindings(draft.id)).map(({ code }) => code)).toContain("purchase_order");

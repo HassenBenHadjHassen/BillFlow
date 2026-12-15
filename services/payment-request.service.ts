@@ -64,7 +64,7 @@ export async function createContractPaymentRequest(invoiceId: string, actor: Con
     const required = new Set([
       "issuer_identity", "issuer_address", "issuer_unknown", "contract_issuer_unknown", "contract_issuer",
       "issuer_siren", "issuer_siret", "issuer_jurisdiction", "client_identity", "client_address", "client_type",
-      "purchase_order", "purchase_order_applicability", "installment_schedule", "installment_approval",
+      "purchase_order", "installment_schedule", "installment_approval",
       "installment_partial", "unclassified_charge", "duplicate_installment", "historical_installment_review",
       "line_items", "totals", "vat_treatment", "line_vat_rate", "line_vat_treatment", "exemption_basis", "reverse_charge_ids",
     ]);
@@ -73,6 +73,9 @@ export async function createContractPaymentRequest(invoiceId: string, actor: Con
     const { data } = document;
     const installments = data.items.filter((_, index) => invoice.items[index].billingCategory === "Installment");
     const amount = billingAmounts(invoice.items).installment;
+    if (data.items.length !== installments.length) {
+      throw new BillFlowActionError("Use a request draft containing only the contractual advance. Invoice supplementary charges separately when they qualify.");
+    }
     if (installments.length !== 1 || amount <= 0 || !data.invoice.paymentMethod ||
         (data.invoice.paymentMethod === "BankTransfer" && !data.company.iban)) {
       throw new Error("Choose a positive contractual amount and enter the issuer’s approved payment details.");

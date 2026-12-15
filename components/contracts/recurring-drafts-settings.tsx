@@ -30,7 +30,7 @@ export function RecurringDraftsSettings({ contract }: { contract: {
     <form className="space-y-4 pt-4" onSubmit={save} key={JSON.stringify(schedule)}>
       <div className="grid gap-3 md:grid-cols-3">
         <label className="bf-field">Frequency<select name="frequency" className="bf-select" defaultValue={schedule?.frequency ?? "Monthly"}>
-          <option>Monthly</option><option>Quarterly</option><option>Yearly</option>
+          <option>Weekly</option><option>Monthly</option><option>Quarterly</option><option>Yearly</option>
         </select></label>
         <label className="bf-field">Next period starts
           <input name="nextInvoiceDate" type="date" className="bf-input" required defaultValue={dateKey(schedule?.nextInvoiceDate ?? contract.startDate)} />

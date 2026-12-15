@@ -12,8 +12,8 @@ async function ensureDatabaseSchema() {
   } catch (err: unknown) {
     const error = err as { code?: string; message?: string };
     if (error?.code === "P2021" || error?.message?.includes("does not exist") || error?.message?.includes("no such table")) {
-      console.log("Database schema not yet initialized. Running 'prisma db push' automatically...");
-      execSync("npx prisma db push --skip-generate", { stdio: "inherit" });
+      console.log("Database schema not yet initialized. Running 'npm run db:push' automatically...");
+      execSync("npm run db:push", { stdio: "inherit" });
       console.log("Database tables initialized successfully.\n");
     }
   }

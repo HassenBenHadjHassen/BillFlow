@@ -58,6 +58,7 @@ async function setup(scenario: "ALIZEE" | "General" = "General") {
   const data: InvoiceInput = {
     clientId: client.id, contractId: contract.id, issuerId: issuer.id, currency: "EUR", issueDate: "2026-12-15", dueDate: "2026-12-22",
     operationType: "Services", billingPeriodStart: "2026-11-15", billingPeriodEnd: "2026-12-14",
+    serviceDate: scenario === "ALIZEE" ? undefined : "2026-12-14",
     purchaseOrderRequired: false, items: [{
       description: scenario === "ALIZEE" ? "Solde restant de 50 % des prestations de programmation et de conseil informatique – Décembre 2026" : "Website maintenance · test fixture",
       quantity: 1, unitPrice: 500, taxRate: 0,
@@ -182,15 +183,16 @@ describe("French invoice rules", () => {
     vi.mocked(getSession).mockResolvedValue(null);
     expect((await apiCreate(request("POST", data))).status).toBe(401);
     vi.mocked(getSession).mockResolvedValue({ id: "invoice-api-test", name: "Test owner", email: "owner@example.test" });
-    const created = await apiCreate(request("POST", { ...data, billingPeriodStart: null, billingPeriodEnd: null }));
+    const created = await apiCreate(request("POST", { ...data, serviceDate: null, billingPeriodStart: null, billingPeriodEnd: null }));
     expect(created.status).toBe(200);
     const { id } = await created.json();
     const context = { params: Promise.resolve({ id }) };
     const preview = await apiDraftCompliance(new Request("https://billflow.example/api/invoices"), context);
     const failed = await apiIssue(request("POST", { confirmed: true }), context);
     expect(failed.status).toBe(422);
-    expect(await preview.json()).toEqual(await failed.clone().json());
-    expect(await failed.json()).toMatchObject({ findings: expect.arrayContaining([expect.objectContaining({ code: "service_date" })]) });
+    const { findings } = await preview.json();
+    expect(await failed.json()).toEqual({ findings });
+    expect(findings).toContainEqual(expect.objectContaining({ code: "service_date" }));
     expect((await apiPatch(request("PATCH", { serviceDate: "2026-12-14" }), context)).status).toBe(200);
     const issueKey = randomUUID();
     const issued = await apiIssue(request("POST", { confirmed: true }, issueKey), context);
