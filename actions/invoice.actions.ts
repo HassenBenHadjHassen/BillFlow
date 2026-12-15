@@ -103,8 +103,9 @@ export async function createInvoiceAction(formData: unknown) {
   }
 }
 
-export async function updateInvoiceStatusAction(id: string, newStatus: string) {
+export async function updateInvoiceStatusAction(id: string, newStatus: string, confirmed?: boolean) {
   await requireAuth();
+  if (newStatus === "Issued" && confirmed !== true) return { success: false, error: "Confirm the formal issuance of this draft." };
   try {
     const invoice = await InvoiceService.updateInvoiceStatus(id, newStatus);
     revalidatePath(`/invoices/${id}`);

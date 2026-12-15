@@ -147,6 +147,8 @@ The HTTPS connection can request `billflow.write` in addition to `billflow.read`
 
 For issuer, client, contract, rate and numbering administration, follow the [MCP configuration guide](docs/mcp-configuration.md). It covers owner authorization, required previews, partial updates, and the additive configuration audit migration. `create_client` requires `confirmed: true` after the owner reviews the proposed client details.
 
+For installment schedules, flexible invoice amounts and separate contractual payment requests, see the [recurring contract billing rollout](docs/recurring-contract-billing.md).
+
 Set `BILLFLOW_SMTP_HOST`, `BILLFLOW_SMTP_PORT`, and `BILLFLOW_SMTP_FROM` for `send_invoice`. Add `BILLFLOW_SMTP_USER` and `BILLFLOW_SMTP_PASSWORD` when the SMTP server requires credentials. Port 465 uses direct TLS. Other ports require STARTTLS. The tool attaches the issued PDF, emails the confirmed billing address from the client record, and marks the invoice as sent after SMTP acceptance. It creates one delivery record per invoice to prevent duplicate sends. Check the SMTP logs if delivery is uncertain.
 
 After deploying input-schema changes, compare the live MCP tool catalog with this checkout and refresh tools in the existing ChatGPT BillFlow app. See the [issuer configuration rollout](docs/issuer-configuration.md) for the read-only verification command and steps.

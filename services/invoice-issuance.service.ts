@@ -12,10 +12,10 @@ export class InvoiceIssuanceService {
     return transaction ? issue(transaction) : invoiceTransaction(issue);
   }
 
-  static async finalize(record: InvoiceRecord, context: InvoiceTransaction, correctionNotice?: string, now = new Date()) {
+  static async finalize(record: InvoiceRecord, context: InvoiceTransaction, correctionNotice?: string, now = new Date(), replacingId?: string) {
     const { tx } = context;
     const issueDate = frenchDate(now);
-    const document = await prepareInvoiceDocument(tx, record, issueDate);
+    const document = await prepareInvoiceDocument(tx, record, issueDate, replacingId);
     const blockers = document.findings.filter(({ severity }) => severity !== "Warning");
     const issuerId = document.issuerId;
     if (blockers.length || !issuerId) throw new InvoiceComplianceError(blockers);
@@ -34,16 +34,28 @@ export class InvoiceIssuanceService {
     data.invoice = { ...data.invoice, invoiceNumber, issueDate: day, status: "Issued", showUnitPrice: true };
     if (data.legal) data.legal.correctionNotice = correctionNotice;
     const pdf = await persistInvoicePdf(record, data, context);
+    const receipt = record.billingMode === "AdvancePayment" ? await tx.contractPaymentRequest.findUniqueOrThrow({ where: { invoiceId: record.id } }) : null;
+    if (receipt) {
+      await tx.payment.create({ data: {
+        invoiceId: record.id, paymentDate: receipt.receiptDate!, reference: receipt.receiptReference,
+        amount: record.total, paymentMethod: data.invoice.paymentMethod ?? "Other",
+        notes: `Versement contractuel ${receipt.reference}`,
+      } });
+    }
     return tx.invoice.update({
       where: { id: record.id },
       data: {
-        status: "Issued", issuedAt: now, issueDate: day, invoiceNumber, sequenceNumber, showUnitPrice: true,
+        status: receipt ? "Paid" : "Issued", paymentDate: receipt?.receiptDate, issuedAt: now, issueDate: day, invoiceNumber, sequenceNumber, showUnitPrice: true,
         draftReference: record.draftReference ?? record.invoiceNumber,
         issuerId, vatTreatment: document.vatTreatment, operationType: data.invoice.operationType,
         pdfUrl: pdf.fileUrl, pdfSha256: pdf.sha256,
         legalSnapshot: JSON.stringify({
           version: 1, issuerId, vatTreatment: document.vatTreatment, clientType: document.clientType,
           payment: document.payment, pdf: data, pdfSha256: pdf.sha256,
+          billing: { mode: record.billingMode, installmentSlot: record.installmentSlot, installmentTreatment: record.installmentTreatment,
+            installmentEvidence: record.installmentEvidence, serviceApprovalEvidence: record.serviceApprovalEvidence,
+            contractTerms: record.installmentSlot ? record.contract?.recurringInvoiceTerms : undefined,
+            items: record.items.map(({ billingCategory, performanceDate, approvalEvidence }) => ({ billingCategory, performanceDate, approvalEvidence })) },
         }),
       },
       include: invoiceInclude,

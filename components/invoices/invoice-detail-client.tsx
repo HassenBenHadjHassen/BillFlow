@@ -141,7 +141,8 @@ export function InvoiceDetailClient({
   };
 
   const handleStatusChange = async (newStatus: string) => {
-    const res = await updateInvoiceStatusAction(invoiceData.id, newStatus);
+    if (newStatus === "Issued" && !window.confirm("Issue this saved draft and allocate its permanent invoice number?")) return;
+    const res = await updateInvoiceStatusAction(invoiceData.id, newStatus, newStatus === "Issued");
     if (res.success && res.invoice) {
       toast({ title: "Status Updated", description: `Invoice is now ${newStatus}.`, type: "success" });
       setInvoiceData(res.invoice);

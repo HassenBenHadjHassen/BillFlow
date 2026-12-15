@@ -3,6 +3,7 @@ import type { InvoiceIssuer, Prisma } from "@prisma/client";
 import { z } from "zod";
 import db from "@/lib/db";
 import { dateKey, frenchDate, frenchPenaltyPeriod, isFrench, normalizeBillingPhone, registrationDigits, validSiren, validSiret, verifiedPenaltyPeriods } from "@/lib/invoice-compliance";
+import { readRecurringTerms } from "@/lib/contract-billing";
 import { ClientSchema, ContractInvoiceTermsFields, IssuerFields, IssuerSchema, NumberingCutoverFields, PenaltyPeriodSchema } from "@/schemas";
 import { ClientService } from "./client.service";
 import { ContractService } from "./contract.service";
@@ -249,14 +250,17 @@ export async function readiness() {
     billingClientReadiness(),
     db.contract.findMany({ where: { isArchived: false, status: "Active" }, select: {
       id: true, title: true, contractNumber: true, issuerId: true, latePenaltyBasis: true, purchaseOrderRequired: true,
-      purchaseOrder: true, client: { select: { purchaseOrderRequired: true } },
+      purchaseOrder: true, recurringInvoiceTerms: true, client: { select: { purchaseOrderRequired: true, customerType: true } },
     } }), listPaymentRatePeriods(),
   ]);
   const contractFindings = contracts.flatMap(({ client, ...contract }) => {
+    const terms = readRecurringTerms(contract.recurringInvoiceTerms);
     const findings = [!contract.issuerId && "Verify the contract issuer against the signed agreement.",
       ["RequiresReview", "LegalInterest"].includes(contract.latePenaltyBasis ?? "") && "Review the contract late-payment clause.",
       (contract.purchaseOrderRequired ?? client.purchaseOrderRequired) == null && !contract.purchaseOrder && "Confirm purchase order applicability.",
-      contract.purchaseOrderRequired === true && !contract.purchaseOrder && "Record the required purchase order reference."].filter(Boolean);
+      contract.purchaseOrderRequired === true && !contract.purchaseOrder && "Record the required purchase order reference.",
+      contract.recurringInvoiceTerms != null && !terms && "Review the recurring invoice schedule.",
+      terms?.billingMode === "RecurringAdvance" && client.customerType !== "Business" && "Review the business client classification for recurring advance invoicing."].filter(Boolean);
     return findings.length ? [{ id: contract.id, contractNumber: contract.contractNumber, findings }] : [];
   });
   return { defaultIssuerId: settings?.defaultIssuerId ?? null,
@@ -267,5 +271,10 @@ export async function readiness() {
         !registrationDigits(issuer.siret).startsWith(registrationDigits(issuer.siren))) })),
     clients: clients.slice(0, 50).map(({ id, name, findings, changes }) => ({ id, name, findings, repairableFields: Object.keys(changes) })), clientReviewCount: clients.length,
     contracts: contractFindings.slice(0, 50), contractReviewCount: contractFindings.length,
+    recurringContracts: contracts.flatMap(({ id, contractNumber, recurringInvoiceTerms }) => {
+      const terms = readRecurringTerms(recurringInvoiceTerms);
+      return terms ? [{ id, contractNumber, frequency: terms.frequency, billingMode: terms.billingMode,
+        installmentCount: terms.installments.length, allowsPaymentRequests: terms.allowPaymentRequests }] : [];
+    }).slice(0, 50),
     currentRatePeriod: frenchPenaltyPeriod(frenchDate(), ratePeriods) ?? null };
 }

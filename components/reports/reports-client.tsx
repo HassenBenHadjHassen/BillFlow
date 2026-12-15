@@ -64,7 +64,9 @@ export function ReportsClient({ initialData }: { initialData: any }) {
             <div className="text-xl font-bold text-emerald-600 dark:text-emerald-400">
               {formatCurrency(balances.totalPaid)}
             </div>
-            <p className="text-[11px] text-slate-400 mt-1">Settled payments</p>
+            <p className="text-[11px] text-slate-400 mt-1">{balances.pendingAdvanceReceipts > 0
+              ? `${formatCurrency(balances.pendingAdvanceReceipts)} received advances pending invoice reconciliation`
+              : "Recorded payments"}</p>
           </CardContent>
         </Card>
 

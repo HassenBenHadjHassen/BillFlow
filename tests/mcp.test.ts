@@ -100,7 +100,7 @@ it("extracts text from a tax PDF with no text layer", async () => {
 it("advertises read-only tools and retrieves invoice data through the stdio process", async () => {
   const { tools } = await mcp.listTools();
   expect(tools.map((tool) => tool.name)).toEqual([
-    "search", "fetch", "billflow_collections", "list_clients", "get_financial_summary", "check_invoice_compliance",
+    "search", "fetch", "billflow_collections", "list_clients", "get_financial_summary", "check_invoice_compliance", "list_contract_installments",
     "list_invoice_issuers", "get_invoice_audit", "preview_invoice_correction", "get_invoice_correction_history",
   ]);
   expect(tools.every((tool) => tool.annotations?.readOnlyHint)).toBe(true);

@@ -1,7 +1,8 @@
 import db from "@/lib/db";
 import { format, startOfYear, endOfYear } from "date-fns";
 import { roundMoney } from "@/lib/financial";
-import { invoiceLedgerStatus, revenueInvoices } from "@/lib/invoice-accounting";
+import { invoiceLedgerStatus, pendingAdvanceReceipts, revenueInvoices } from "@/lib/invoice-accounting";
+import { monthlyContractAmount } from "@/lib/contract-billing";
 
 export class ReportService {
   static async getFinancialReports(startDate?: Date, endDate?: Date) {
@@ -12,8 +13,8 @@ export class ReportService {
       if (endDate) wherePayments.paymentDate.lte = endDate;
     }
 
-    const [allPayments, allInvoices, activeContracts] = await Promise.all([
-      db.payment.findMany({
+    const [registeredPayments, allInvoices, activeContracts, pending, pendingInRange] = await db.$transaction((tx) => Promise.all([
+      tx.payment.findMany({
         where: wherePayments,
         include: {
           invoice: {
@@ -22,7 +23,7 @@ export class ReportService {
         },
         orderBy: { paymentDate: "asc" },
       }),
-      db.invoice.findMany({
+      tx.invoice.findMany({
         where: revenueInvoices,
         include: {
           client: true,
@@ -30,11 +31,14 @@ export class ReportService {
         },
         orderBy: { issueDate: "desc" },
       }),
-      db.contract.findMany({
+      tx.contract.findMany({
         where: { isArchived: false, status: "Active" },
         include: { client: true },
       }),
-    ]);
+      pendingAdvanceReceipts(tx),
+      pendingAdvanceReceipts(tx, wherePayments.paymentDate),
+    ]));
+    const allPayments = [...registeredPayments, ...pendingInRange].sort((a, b) => +a.paymentDate - +b.paymentDate);
 
     // 1. Revenue by Month
     const revenueByMonthMap: Record<string, number> = {};
@@ -59,18 +63,20 @@ export class ReportService {
     }));
 
     // 3. Revenue by Client
-    const revenueByClientMap: Record<string, { clientName: string; totalPaid: number; totalInvoiced: number }> = {};
+    const revenueByClientMap: Record<string, { clientName: string; totalPaid: number; totalInvoiced: number; outstanding: number }> = {};
     for (const inv of allInvoices) {
       const cName = inv.client.companyName;
       if (!revenueByClientMap[cName]) {
-        revenueByClientMap[cName] = { clientName: cName, totalPaid: 0, totalInvoiced: 0 };
+        revenueByClientMap[cName] = { clientName: cName, totalPaid: 0, totalInvoiced: 0, outstanding: 0 };
       }
       revenueByClientMap[cName].totalInvoiced += inv.total;
+      const received = inv.payments.reduce((sum, payment) => sum + payment.amount, 0);
+      revenueByClientMap[cName].outstanding += invoiceLedgerStatus(inv, received).remainingBalance;
     }
     for (const p of allPayments) {
       const cName = p.invoice.client.companyName;
       if (!revenueByClientMap[cName]) {
-        revenueByClientMap[cName] = { clientName: cName, totalPaid: 0, totalInvoiced: 0 };
+        revenueByClientMap[cName] = { clientName: cName, totalPaid: 0, totalInvoiced: 0, outstanding: 0 };
       }
       revenueByClientMap[cName].totalPaid += p.amount;
     }
@@ -79,12 +85,13 @@ export class ReportService {
       clientName: item.clientName,
       totalInvoiced: roundMoney(item.totalInvoiced),
       totalPaid: roundMoney(item.totalPaid),
-      outstanding: Math.max(0, roundMoney(item.totalInvoiced - item.totalPaid)),
+      outstanding: roundMoney(item.outstanding),
     }));
 
     // 4. Balances summary
     let totalInvoicedAll = 0;
-    let totalPaidAll = 0;
+    const pendingAdvanceTotal = roundMoney(pending.reduce((sum, receipt) => sum + receipt.amount, 0));
+    let totalPaidAll = pendingAdvanceTotal;
     let outstandingAll = 0;
     let overdueAll = 0;
 
@@ -101,12 +108,7 @@ export class ReportService {
     }
 
     // 5. Contracted MRR & ARR
-    let contractedMonthly = 0;
-    for (const c of activeContracts) {
-      if (c.billingFrequency === "Monthly") contractedMonthly += c.amount;
-      else if (c.billingFrequency === "Quarterly") contractedMonthly += c.amount / 3;
-      else if (c.billingFrequency === "Yearly") contractedMonthly += c.amount / 12;
-    }
+    const contractedMonthly = activeContracts.reduce((sum, contract) => sum + monthlyContractAmount(contract), 0);
     const contractedYearly = contractedMonthly * 12;
 
     return {
@@ -118,6 +120,7 @@ export class ReportService {
         totalPaid: roundMoney(totalPaidAll),
         outstanding: roundMoney(outstandingAll),
         overdue: roundMoney(overdueAll),
+        pendingAdvanceReceipts: pendingAdvanceTotal,
       },
       contracted: {
         monthly: roundMoney(contractedMonthly),

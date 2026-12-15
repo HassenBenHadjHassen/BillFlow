@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { getInvoiceLogo } from "@/lib/invoice";
 import { CONTRACT_PENALTY_BASES, INVOICE_PAYMENT_METHODS, isFrench, registrationDigits, validSiren, validSiret, VAT_TREATMENTS } from "@/lib/invoice-compliance";
+import { BILLING_CATEGORIES, BILLING_MODES, INSTALLMENT_TREATMENTS, RecurringTermsFields } from "@/lib/contract-billing";
 
 export const LoginSchema = z.object({
   email: z.string().email("Please enter a valid email address"),
@@ -64,6 +65,7 @@ export const ContractSchema = z.object({
   paymentMethod: z.enum(INVOICE_PAYMENT_METHODS).optional().nullable(),
   purchaseOrder: z.string().max(120).optional().nullable(),
   purchaseOrderRequired: z.boolean().optional().nullable(),
+  recurringInvoiceTerms: RecurringTermsFields.optional().nullable(),
   status: z.enum(["Draft", "Active", "ExpiringSoon", "Expired", "Terminated"]).default("Active"),
   signedDate: z.string().optional().nullable(),
   notes: z.string().optional().nullable(),
@@ -87,12 +89,22 @@ export const RenewContractSchema = z.object({
 });
 export type RenewContractInput = z.infer<typeof RenewContractSchema>;
 
+export const invoiceDate = z.string().refine((value) => {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return false;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return date.toISOString().slice(0, 10) === value;
+  return z.string().datetime({ offset: true }).safeParse(value).success;
+}, "Enter a valid invoice date");
+
 export const InvoiceItemSchema = z.object({
   description: z.string().trim().min(1, "Line item description is required").max(2000),
   quantity: z.coerce.number().finite().min(0.01, "Quantity must be greater than 0"),
   unitPrice: z.coerce.number().finite().min(0, "Unit price must be at least 0"),
   taxRate: z.coerce.number().finite().min(0).max(100).default(0),
   discount: z.coerce.number().finite().min(0).optional(),
+  billingCategory: z.enum(BILLING_CATEGORIES).optional().nullable(),
+  performanceDate: invoiceDate.optional().nullable(),
+  approvalEvidence: z.string().trim().min(10).max(2000).optional().nullable(),
 });
 export type InvoiceItemInput = z.infer<typeof InvoiceItemSchema>;
 
@@ -116,13 +128,6 @@ export const SaveInvoiceSchema = z.object({
 });
 export type SaveInvoiceInput = z.infer<typeof SaveInvoiceSchema>;
 
-export const invoiceDate = z.string().refine((value) => {
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return false;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return date.toISOString().slice(0, 10) === value;
-  return z.string().datetime({ offset: true }).safeParse(value).success;
-}, "Enter a valid invoice date");
-
 export const InvoiceFields = z.object({
   clientId: z.string().min(1, "Client is required"),
   contractId: z.string().optional().nullable(),
@@ -139,6 +144,12 @@ export const InvoiceFields = z.object({
   issuerId: z.string().min(1).optional().nullable(),
   serviceDate: invoiceDate.optional().nullable(),
   advancePaymentDate: invoiceDate.optional().nullable(),
+  billingMode: z.enum(BILLING_MODES).optional().nullable(),
+  installmentSlot: z.number().int().min(1).max(31).optional().nullable(),
+  installmentTreatment: z.enum(INSTALLMENT_TREATMENTS).optional().nullable(),
+  installmentEvidence: z.string().trim().min(10).max(2000).optional().nullable(),
+  serviceApprovalEvidence: z.string().trim().min(10).max(2000).optional().nullable(),
+  advanceInvoiceId: z.string().min(1).optional().nullable(),
   purchaseOrder: z.string().trim().max(120).optional().nullable(),
   purchaseOrderRequired: z.boolean().optional().nullable(),
   paymentMethod: z.enum(INVOICE_PAYMENT_METHODS).optional().nullable(),
@@ -165,6 +176,29 @@ export const InvoiceSchema = InvoiceFields.refine(({ issueDate, dueDate }) => !d
   path: ["billingPeriodEnd"],
 });
 export type InvoiceInput = z.infer<typeof InvoiceSchema>;
+
+export const ContractAdvanceReceiptFields = z.object({
+  receivedOn: invoiceDate,
+  amount: z.number().finite().positive().max(999_999_999),
+  reference: z.string().trim().min(1).max(160),
+  evidence: z.string().trim().min(10).max(2000),
+}).strict();
+
+export const PrepareInstallmentFields = z.object({
+  contractId: z.string().min(1),
+  periodDay: invoiceDate,
+  slot: z.number().int().min(1).max(31),
+  changes: InvoiceFields.pick({ issueDate: true, notes: true, serviceDate: true, serviceApprovalEvidence: true }).partial().strict().optional(),
+  additionalItems: InvoiceFields.shape.items.optional(),
+}).strict();
+
+export const HistoricalInstallmentFields = z.object({
+  invoiceId: z.string().min(1),
+  periodDay: invoiceDate,
+  slot: z.number().int().min(1).max(31).nullable(),
+  amount: z.number().finite().min(0).max(999_999_999),
+  evidence: z.string().trim().min(15).max(2000),
+}).strict();
 
 export const PaymentSchema = z.object({
   invoiceId: z.string().min(1, "Invoice ID is required"),
@@ -269,6 +303,7 @@ export const ContractInvoiceTermsFields = ContractSchema.pick({
   issuerId: true, currency: true, vatTreatment: true, invoiceTaxRate: true, paymentTerms: true,
   paymentMethod: true, earlyDiscount: true, latePenaltyRate: true, latePenaltyBasis: true,
   purchaseOrder: true, purchaseOrderRequired: true,
+  recurringInvoiceTerms: true,
 }).extend({ paymentTerms: z.number().int().min(0) }).partial().strict();
 
 export const NumberingCutoverFields = z.object({

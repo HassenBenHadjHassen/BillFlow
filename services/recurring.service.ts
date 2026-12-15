@@ -87,6 +87,9 @@ export class RecurringBillingService {
     }
 
     const contract = config.contract;
+    if (contract.recurringInvoiceTerms) {
+      return { generated: false, reason: "Prepare this contract’s installments from its reviewed invoice schedule." };
+    }
     if (contract.status !== "Active") {
       return { generated: false, reason: `Contract is not Active (current status: ${contract.status})` };
     }

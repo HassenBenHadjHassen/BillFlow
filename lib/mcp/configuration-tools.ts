@@ -70,7 +70,7 @@ export function registerConfigurationReads(server: McpServer, base: URL, scopes:
     const contract = await db.contract.findUnique({ where: { id: bareId(contractId, "contract") }, select: {
       id: true, title: true, contractNumber: true, status: true, isArchived: true, clientId: true, issuerId: true, currency: true,
       vatTreatment: true, invoiceTaxRate: true, paymentTerms: true, paymentMethod: true, purchaseOrderRequired: true,
-      purchaseOrder: true, earlyDiscount: true, latePenaltyBasis: true, latePenaltyRate: true, updatedAt: true,
+      purchaseOrder: true, earlyDiscount: true, latePenaltyBasis: true, latePenaltyRate: true, updatedAt: true, recurringInvoiceTerms: true,
       client: { select: { companyName: true, customerType: true, purchaseOrderRequired: true } },
       issuer: { select: { legalName: true, defaultVatTreatment: true, paymentMethod: true, earlyDiscount: true, latePenaltyRate: true } },
     } });

@@ -249,11 +249,12 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
   expect(list.status).toBe(200);
   const { result } = await list.json();
   expect(result.tools.map((tool: { name: string }) => tool.name)).toEqual([
-    "search", "fetch", "billflow_collections", "list_clients", "get_financial_summary", "check_invoice_compliance",
+    "search", "fetch", "billflow_collections", "list_clients", "get_financial_summary", "check_invoice_compliance", "list_contract_installments",
     "list_invoice_issuers", "get_invoice_audit", "preview_invoice_correction", "get_invoice_correction_history",
     "get_invoice_issuer", "get_client", "get_contract_invoice_terms", "list_payment_rate_periods", "preview_numbering_cutover", "check_configuration_readiness",
     "create_client", "create_invoice", "update_invoice", "regenerate_draft_invoice_pdf", "issue_invoice",
-    "create_replacement_invoice", "create_credit_note", "create_quote", "record_payment", "send_invoice", "upload_document",
+    "create_replacement_invoice", "create_credit_note", "create_quote", "prepare_installment_invoice", "create_contract_payment_request",
+    "record_contract_advance", "review_historical_installment", "record_payment", "send_invoice", "upload_document",
     "create_invoice_issuer", "update_invoice_issuer", "update_client", "update_contract_invoice_terms",
     "create_payment_rate_period", "update_payment_rate_period", "approve_numbering_cutover",
   ]);
@@ -264,10 +265,11 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
   ]);
   const confirmations = new Set([
     "create_client", "create_invoice", "update_invoice", "regenerate_draft_invoice_pdf", "issue_invoice",
+    "prepare_installment_invoice", "create_contract_payment_request", "record_contract_advance", "review_historical_installment",
     "create_replacement_invoice", "create_credit_note", "send_invoice", ...configurationWrites,
   ]);
   const writes = result.tools.filter((tool: { annotations: { readOnlyHint: boolean } }) => !tool.annotations.readOnlyHint);
-  expect(writes).toHaveLength(18);
+  expect(writes).toHaveLength(22);
   for (const { name, inputSchema, _meta } of writes) {
     expect(_meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE, MCP_WRITE_SCOPE] }]);
     expect(inputSchema.additionalProperties, name).toBe(false);
@@ -283,6 +285,10 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
   expect(creation.required).not.toContain("dueDate");
   expect(creation.required).not.toContain("currency");
   expect(creation.properties).toHaveProperty("paymentMethod");
+  expect(creation.properties).toHaveProperty("billingMode");
+  expect(creation.properties.items.items.properties).toHaveProperty("billingCategory");
+  const termsUpdate = writes.find(({ name }: { name: string }) => name === "update_contract_invoice_terms").inputSchema;
+  expect(termsUpdate.properties.changes.properties).toHaveProperty("recurringInvoiceTerms");
   const blocked = await mcp(rpc("tools/call", issued.access_token, { name: "create_client", arguments: {
     requestId: "readonly-scope", companyName: "Read-only client", email: "readonly@example.invalid", confirmed: true,
   } }));

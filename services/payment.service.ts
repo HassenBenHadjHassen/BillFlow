@@ -32,6 +32,9 @@ export class PaymentService {
       if (data.reference && ledger.payments.some(({ reference }) => reference === data.reference)) {
         throw new Error("That payment reference is already recorded.");
       }
+      if (data.reference && await tx.contractPaymentRequest.findUnique({ where: { receiptReference: data.reference } })) {
+        throw new Error("That payment reference already belongs to a verified contractual advance.");
+      }
 
       // Create payment
       const payment = await tx.payment.create({
@@ -75,6 +78,7 @@ export class PaymentService {
       });
 
       if (!payment) throw new Error("Payment not found");
+      if (payment.invoice.billingMode === "AdvancePayment") throw new Error("Review the linked contractual advance before changing its reconciled receipt.");
       if (payment.invoice.status === "Superseded") throw new Error("This payment is part of an approved correction and must be retained.");
 
       // Delete payment
@@ -127,6 +131,7 @@ export class PaymentService {
       });
 
       if (!payment) throw new Error("Payment not found");
+      if (payment.invoice.billingMode === "AdvancePayment") throw new Error("Review the linked contractual advance before changing its reconciled receipt.");
       if (payment.invoice.status === "Superseded") throw new Error("This payment is part of an approved correction and its receipt date is retained.");
 
       const updatedPayment = await tx.payment.update({

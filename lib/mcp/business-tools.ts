@@ -6,7 +6,7 @@ import { z } from "zod";
 import db from "@/lib/db";
 import { calculateInvoiceTotals, calculateItemTotal, roundMoney } from "@/lib/financial";
 import { INVOICE_TAX_RATE } from "@/lib/invoice";
-import { ClientSchema, InvoiceFields, InvoiceItemSchema, InvoiceSchema, PaymentSchema } from "@/schemas";
+import { ClientSchema, ContractAdvanceReceiptFields, HistoricalInstallmentFields, InvoiceFields, InvoiceItemSchema, InvoiceSchema, PaymentSchema, PrepareInstallmentFields } from "@/schemas";
 import { ClientService } from "@/services/client.service";
 import { DocumentService } from "@/services/document.service";
 import { InvoiceService } from "@/services/invoice.service";
@@ -25,6 +25,11 @@ import { filterAudit } from "@/services/invoice-audit.service";
 import { ConfigurationError } from "@/services/invoice-configuration.service";
 import { auditConfiguration } from "@/services/configuration-audit.service";
 import { registerConfigurationReads, registerConfigurationWrites } from "./configuration-tools";
+import { getInstallmentPlan, reviewHistoricalInstallment } from "@/services/contract-billing.service";
+import { createContractPaymentRequest, recordContractAdvance } from "@/services/payment-request.service";
+import type { InvoicePdfData } from "@/services/pdf.service";
+import { billingAmounts } from "@/lib/contract-billing";
+import { dateKey } from "@/lib/invoice-compliance";
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const requestId = z.string().trim().min(8).max(120).describe("A fresh unique ID for this action. Reuse it with the same details if retrying.");
@@ -60,12 +65,24 @@ async function financialSummary(startDate: string, endDate: string) {
   if (startDate > endDate) throw new BillFlowActionError("The start date must be on or before the end date.");
   const start = new Date(`${startDate}T00:00:00Z`);
   const end = new Date(`${endDate}T23:59:59.999Z`);
-  const [invoices, payments] = await db.$transaction([
+  const [invoices, payments, requests] = await db.$transaction([
     db.invoice.findMany({ where: { ...revenueInvoices, issueDate: { lte: end } },
-      select: { issueDate: true, dueDate: true, total: true, currency: true, id: true } }),
+      select: { issueDate: true, dueDate: true, total: true, subtotal: true, currency: true, id: true,
+        advanceInvoice: { select: { subtotal: true } }, items: { select: { billingCategory: true, total: true } },
+        installmentReview: { select: { amount: true } } } }),
     db.payment.findMany({ where: { paymentDate: { lte: end }, invoice: revenueInvoices },
       select: { paymentDate: true, invoiceId: true, amount: true, invoice: { select: { currency: true } } } }),
+    db.contractPaymentRequest.findMany({ where: { createdAt: { lte: end } },
+      select: { receiptDate: true, createdAt: true, snapshot: true, invoice: { select: { issuedAt: true } } } }),
   ]);
+  const contractBilling = new Map<string, { currency: string; installmentNet: number; supplementaryNet: number;
+    paymentRequestsCreated: number; advancesReceived: number; pendingReconciliation: number }>();
+  const billingFor = (currency: string) => {
+    const row = contractBilling.get(currency) ?? { currency, installmentNet: 0, supplementaryNet: 0,
+      paymentRequestsCreated: 0, advancesReceived: 0, pendingReconciliation: 0 };
+    contractBilling.set(currency, row);
+    return row;
+  };
   const totals = new Map<string, { currency: string; invoiced: number; collected: number; outstanding: number; overdue: number; invoiceCount: number; paymentCount: number }>();
   const summaryFor = (code: string) => {
     const currency = code.toUpperCase();
@@ -91,12 +108,35 @@ async function financialSummary(startDate: string, endDate: string) {
     if (invoice.issueDate >= start) {
       summary.invoiced += total;
       summary.invoiceCount++;
+      const amounts = invoice.installmentReview ? { installment: invoice.installmentReview.amount,
+        supplementary: roundMoney(invoice.subtotal - invoice.installmentReview.amount) } : billingAmounts(invoice.items);
+      if (amounts.installment || amounts.supplementary) {
+        const row = billingFor(invoice.currency);
+        row.installmentNet = roundMoney(row.installmentNet + amounts.installment - (invoice.advanceInvoice?.subtotal ?? 0));
+        row.supplementaryNet = roundMoney(row.supplementaryNet + amounts.supplementary);
+      }
     }
     summary.outstanding += balance;
     if (invoice.dueDate.toISOString().slice(0, 10) < endDate) summary.overdue += balance;
   }
+  for (const request of requests) {
+    const snapshot = request.snapshot as unknown as InvoicePdfData;
+    const row = billingFor(snapshot.invoice.currency);
+    if (request.createdAt >= start) row.paymentRequestsCreated++;
+    if (request.receiptDate && request.receiptDate >= start && request.receiptDate <= end) {
+      row.advancesReceived = roundMoney(row.advancesReceived + snapshot.invoice.total);
+      if (!request.invoice.issuedAt || request.invoice.issuedAt > end) row.pendingReconciliation =
+        roundMoney(row.pendingReconciliation + snapshot.invoice.total);
+      if (!request.invoice.issuedAt) {
+        const summary = summaryFor(snapshot.invoice.currency);
+        summary.collected += Math.round(snapshot.invoice.total * 100);
+        summary.paymentCount++;
+      }
+    }
+  }
   return {
     startDate, endDate, timezone: "UTC", balanceAsOf: endDate,
+    contractBilling: [...contractBilling.values()].sort((a, b) => a.currency.localeCompare(b.currency)),
     totals: [...totals.values()].sort((a, b) => a.currency.localeCompare(b.currency)).map((row) => ({
       ...row, invoiced: row.invoiced / 100, collected: row.collected / 100, outstanding: row.outstanding / 100, overdue: row.overdue / 100,
     })),
@@ -145,6 +185,13 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
   }, async ({ invoiceId }) => {
     try { return result({ findings: await InvoiceService.draftFindings(key(invoiceId, "invoice")) }); }
     catch { return unavailable("Choose a draft. Use the historical audit for issued invoices."); }
+  });
+  server.registerTool("list_contract_installments", {
+    description: "Preview the selected recurring period, proposed deadline, each installment and its invoiced and remaining amounts, historic review risks, payment requests and advance eligibility.",
+    inputSchema: z.object({ contractId: recordId, periodDay: date }).strict(), annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ contractId, periodDay }) => {
+    try { return result(await getInstallmentPlan(key(contractId, "contract"), periodDay)); }
+    catch { return unavailable("Choose a date covered by reviewed recurring invoice terms."); }
   });
   server.registerTool("list_invoice_issuers", {
     description: "List configured legal issuers, including the French default and numbering readiness.",
@@ -300,6 +347,47 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
         return { id: `document:${doc.id}`, quoteNumber: number, currency: input.currency, total: totals.total, validUntil: input.validUntil };
       });
       return { ...quote, url: url(base, "document", key(quote.id, "document")) };
+    });
+
+  writeTool("prepare_installment_invoice", "Prepare a contractual installment draft using the existing client, issuer and payment defaults. Additional items need their own category, date and approval evidence. Use the existing draft if already prepared.",
+    PrepareInstallmentFields.extend({ requestId, confirmed: confirmation }), async ({ requestId, confirmed: _confirmed, ...input }) => {
+      const data = { ...input, contractId: key(input.contractId, "contract"), periodDay: dateKey(input.periodDay) };
+      return runMutation("prepare_installment_invoice", requestId, data, async (transaction) => {
+        const invoice = await InvoiceService.prepareInstallment(data, transaction);
+        return { ...invoiceResult(invoice), url: url(base, "invoice", invoice.id) };
+      });
+    });
+
+  writeTool("create_contract_payment_request", "Create a pro forma request for the contractual line of an existing installment draft using the contract’s payment-request terms. The PDF has a separate reference. Confirm before saving and share it separately if authorized.",
+    z.object({ invoiceId: recordId, requestId, confirmed: confirmation }), async ({ invoiceId, requestId }, auth) => {
+      const ownerId = auth.extra?.ownerId;
+      if (typeof ownerId !== "string" || !ownerId) throw new ConfigurationError("A BillFlow owner connection is required.");
+      const id = key(invoiceId, "invoice");
+      return runMutation("create_contract_payment_request", requestId, { id, ownerId }, async (transaction) => {
+        const request = await createContractPaymentRequest(id, { id: ownerId, source: "mcp" }, transaction);
+        return { id: request.id, invoiceId: id, reference: request.reference,
+          pdfUrl: new URL(`/api/payment-requests/${encodeURIComponent(request.id)}`, base).href };
+      });
+    });
+
+  writeTool("record_contract_advance", "Register bank or payment evidence for money actually received against a contractual request. The draft stays unissued. Confirm the date, exact amount and unique receipt reference with the owner.",
+    z.object({ paymentRequestId: recordId, receipt: ContractAdvanceReceiptFields, requestId, confirmed: confirmation }), async ({ paymentRequestId, receipt, requestId }, auth) => {
+      const ownerId = auth.extra?.ownerId;
+      if (typeof ownerId !== "string" || !ownerId) throw new ConfigurationError("A BillFlow owner connection is required.");
+      const id = key(paymentRequestId, "paymentRequest");
+      return runMutation("record_contract_advance", requestId, { id, receipt, ownerId }, async (transaction) => {
+        const request = await recordContractAdvance(id, receipt, { id: ownerId, source: "mcp" }, transaction);
+        return { id, invoiceId: request.invoiceId, receiptDate: request.receiptDate, url: url(base, "invoice", request.invoiceId) };
+      });
+    });
+
+  writeTool("review_historical_installment", "Record an evidence-backed classification of a historical invoice against its original installment, or confirm that it contains only supplementary charges. Leaves the source invoice and its payments intact.",
+    HistoricalInstallmentFields.extend({ requestId, confirmed: confirmation }), async ({ invoiceId, requestId, confirmed: _confirmed, ...values }, auth) => {
+      const id = auth.extra?.ownerId;
+      if (typeof id !== "string" || !id) throw new ConfigurationError("A BillFlow owner connection is required.");
+      const data = { ...values, invoiceId: key(invoiceId, "invoice") };
+      return runMutation("review_historical_installment", requestId, { ...data, id },
+        ({ tx }) => reviewHistoricalInstallment(tx, data, { id, source: "mcp" }));
     });
 
   writeTool("record_payment", "Register a payment already received against an invoice. Confirm the invoice, amount and currency, payment date, and method. This updates BillFlow’s ledger and does not charge the client.",

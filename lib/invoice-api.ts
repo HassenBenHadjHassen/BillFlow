@@ -6,7 +6,7 @@ import { z } from "zod";
 export async function invoiceApiMutation(
   request: Request,
   operation: string,
-  run: (input: unknown, transaction: BillFlowTransaction) => Promise<Record<string, unknown>>,
+  run: (input: unknown, transaction: BillFlowTransaction, ownerId: string) => Promise<Record<string, unknown>>,
 ) {
   const session = await getSession();
   if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });
@@ -19,7 +19,7 @@ export async function invoiceApiMutation(
   }
   try {
     const body: unknown = await request.json();
-    const result = await runMutation(operation, session.id + ":" + requestId, body, (transaction) => run(body, transaction));
+    const result = await runMutation(operation, session.id + ":" + requestId, body, (transaction) => run(body, transaction, session.id));
     return Response.json(result, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     if (error instanceof InvoiceComplianceError) return Response.json({ findings: error.findings }, { status: 422 });

@@ -1,5 +1,6 @@
 import db from "@/lib/db";
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
+import { readRecurringTerms, RecurringTermsSchema } from "@/lib/contract-billing";
 import { revenueInvoices } from "@/lib/invoice-accounting";
 import { ContractInput, RenewContractInput } from "@/schemas";
 import { roundMoney } from "@/lib/financial";
@@ -164,6 +165,7 @@ export class ContractService {
     data: ContractInput,
     file?: { buffer: Buffer; fileName: string; mimeType: string } | null
   ) {
+    if (data.recurringInvoiceTerms) throw new Error("Choose the saved contract’s reviewed invoice terms to configure installments.");
     const startDate = new Date(data.startDate);
     const endDate = data.endDate ? new Date(data.endDate) : null;
     const renewalDate = data.renewalDate ? new Date(data.renewalDate) : null;
@@ -306,12 +308,27 @@ export class ContractService {
         ? "RequiresReview" : data.latePenaltyBasis;
       const penaltyChanged = (latePenaltyBasis !== undefined && current.latePenaltyBasis !== latePenaltyBasis) ||
         (data.latePenaltyRate !== undefined && current.latePenaltyRate !== data.latePenaltyRate);
+      const recurringTerms = data.recurringInvoiceTerms ? RecurringTermsSchema.parse(data.recurringInvoiceTerms) : data.recurringInvoiceTerms;
+      const recurringChanged = recurringTerms !== undefined && JSON.stringify(recurringTerms) !== JSON.stringify(current.recurringInvoiceTerms);
+      const currentSchedule = readRecurringTerms(current.recurringInvoiceTerms);
+      const scheduleShape = (terms: typeof currentSchedule) => terms && [terms.frequency, terms.effectiveFrom, terms.periodDays, terms.amount, terms.installments];
+      const redefinesSchedule = currentSchedule && ((recurringChanged &&
+        JSON.stringify(scheduleShape(recurringTerms ?? null)) !== JSON.stringify(scheduleShape(currentSchedule))) ||
+        (data.currency && data.currency !== current.currency));
+      if (redefinesSchedule && await tx.invoice.findFirst({ where: {
+        contractId: id, status: { notIn: ["Cancelled", "Superseded"] }, OR: [
+          { status: { not: "Draft" }, installmentSlot: { not: null } },
+          { installmentReview: { isNot: null } }, { paymentRequest: { isNot: null } },
+        ],
+      }, select: { id: true } })) {
+        throw new Error("Choose a new contract version for permanent schedule changes once installments or payment requests have been recorded.");
+      }
       let issuerApproval: string | undefined;
-      if (issuerChanged || penaltyChanged) {
+      if (issuerChanged || penaltyChanged || recurringChanged) {
         if (current.isArchived) throw new Error("Review billing terms on an active contract.");
         const evidence = review?.evidence.trim();
         if (!review?.confirmed || !evidence || evidence.length < 15) {
-          throw new Error("Confirm the reviewed agreement and record its evidence before changing the contract issuer or penalty clause.");
+          throw new Error("Confirm the reviewed agreement and record its evidence before changing contract invoice terms.");
         }
         const previous: unknown[] = current.issuerApproval ? JSON.parse(current.issuerApproval) : [];
         issuerApproval = JSON.stringify([...previous, {
@@ -319,6 +336,7 @@ export class ContractService {
           oldIssuerId: current.issuerId, issuerId: data.issuerId === undefined ? current.issuerId : data.issuerId,
           oldLatePenaltyBasis: current.latePenaltyBasis, latePenaltyBasis: latePenaltyBasis === undefined ? current.latePenaltyBasis : latePenaltyBasis,
           oldLatePenaltyRate: current.latePenaltyRate, latePenaltyRate: data.latePenaltyRate === undefined ? current.latePenaltyRate : data.latePenaltyRate,
+          ...(recurringChanged && { oldRecurringInvoiceTerms: current.recurringInvoiceTerms, recurringInvoiceTerms: recurringTerms }),
         }]);
       }
       return tx.contract.update({
@@ -336,6 +354,7 @@ export class ContractService {
           paymentTerms: data.paymentTerms,
           issuerId: data.issuerId,
           issuerApproval,
+          recurringInvoiceTerms: recurringTerms === null ? Prisma.DbNull : recurringTerms,
           vatTreatment: data.vatTreatment,
           invoiceTaxRate: data.invoiceTaxRate,
           purchaseOrder: data.purchaseOrder,

@@ -131,6 +131,7 @@ model Contract {
   purchaseOrder      String?
   purchaseOrderRequired Boolean?
   issuerApproval     String?
+  recurringInvoiceTerms Json?
   title              String
   contractNumber     String            @unique
   description        String?
@@ -155,6 +156,7 @@ model Contract {
   invoices           Invoice[]
   documents          Document[]
   recurringBilling   RecurringBilling?
+  paymentRequests    ContractPaymentRequest[]
 
   @@index([clientId])
   @@index([status])
@@ -203,6 +205,14 @@ model Invoice {
   vatTreatment       String?
   serviceDate        DateTime?
   advancePaymentDate DateTime?
+  billingMode        String?
+  installmentSlot    Int?
+  installmentTreatment String?
+  installmentEvidence String?
+  serviceApprovalEvidence String?
+  advanceInvoiceId   String?
+  advanceInvoice     Invoice? @relation("AdvanceDeduction", fields: [advanceInvoiceId], references: [id], onDelete: Restrict)
+  advanceDeduction   Invoice? @relation("AdvanceDeduction")
   purchaseOrder      String?
   purchaseOrderRequired Boolean?
   paymentMethod      String?
@@ -236,6 +246,8 @@ model Invoice {
   corrections        InvoiceCorrection[] @relation("CorrectedInvoice")
   replacementFor     InvoiceCorrection?  @relation("ReplacementInvoice")
   creditFor          InvoiceCorrection?  @relation("CorrectionCreditNote")
+  paymentRequest     ContractPaymentRequest?
+  installmentReview HistoricalInstallmentReview?
 
   @@unique([issuerId, sequenceNumber])
   @@index([correctionRootId])
@@ -246,6 +258,8 @@ model Invoice {
   @@index([issueDate])
   @@index([dueDate])
   @@index([billingPeriodStart, billingPeriodEnd])
+  @@index([contractId, billingPeriodStart, installmentSlot])
+  @@unique([advanceInvoiceId])
   @@index([isArchived])
 }
 
@@ -260,9 +274,38 @@ model InvoiceItem {
   taxRate     Float    @default(20)
   total       Float    @default(0)
   position    Int      @default(0)
+  billingCategory String?
+  performanceDate DateTime?
+  approvalEvidence String?
   createdAt   DateTime @default(now())
 
   @@index([invoiceId])
+}
+
+model ContractPaymentRequest {
+  id              String   @id @default(cuid())
+  invoiceId       String   @unique
+  invoice         Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  contractId      String
+  contract        Contract @relation(fields: [contractId], references: [id], onDelete: Restrict)
+  installmentKey  String   @unique
+  reference       String   @unique
+  snapshot        Json
+  receiptDate     DateTime?
+  receiptReference String? @unique
+  receiptEvidence String?
+  createdAt       DateTime @default(now())
+}
+
+model HistoricalInstallmentReview {
+  invoiceId     String   @id
+  invoice       Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  periodStart   DateTime
+  slot          Int?
+  amount        Float
+  evidence      String
+  reviewedBy    String
+  reviewedAt    DateTime @default(now())
 }
 
 model Payment {

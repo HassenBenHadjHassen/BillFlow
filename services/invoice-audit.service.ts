@@ -159,8 +159,12 @@ export async function auditInvoiceRecords(invoices: AuditInvoice[], documents: A
     if (invoice.items.length) {
       const computed = calculateInvoiceTotals(invoice.items);
       const sign = invoice.kind === "CreditNote" ? -1 : 1;
-      if (computed.total !== roundMoney(invoice.total * sign) || computed.subtotal !== roundMoney(invoice.subtotal * sign) ||
-          computed.taxAmount !== roundMoney(invoice.taxAmount * sign)) add("database_line_totals", "Database line items do not reconcile with invoice totals.", "Error");
+      const deduction = snapshot?.pdf.legal?.advanceDeduction;
+      if (computed.total !== roundMoney(invoice.total * sign + (deduction?.total ?? 0)) ||
+          computed.subtotal !== roundMoney(invoice.subtotal * sign + (deduction?.subtotal ?? 0)) ||
+          computed.taxAmount !== roundMoney(invoice.taxAmount * sign + (deduction?.tax ?? 0))) {
+        add("database_line_totals", "Database line items do not reconcile with invoice totals.", "Error");
+      }
     }
     if (pdfInspected) {
       if (printedNumber && comparable(printedNumber) !== comparable(invoice.invoiceNumber)) add("number_mismatch", "The printed invoice number differs from the database number.", "Error");
@@ -192,7 +196,7 @@ export async function auditInvoiceRecords(invoices: AuditInvoice[], documents: A
       if (client.phone && !normalizeBillingPhone(client.phone, client.country)) add("client_phone", "Check the client phone formatting.", "Warning");
       if (issuer?.phone && !normalizeBillingPhone(issuer.phone, issuer.country)) add("issuer_phone", "Check the issuer phone formatting.", "Warning");
       if (/\b(?:tel(?:ephone)?|phone)\s*:\s*(?:\+33\s*0\d|\+\s*\+33)/.test(text)) add("pdf_phone", "The PDF contains an incorrectly formatted French dialing prefix.", "Warning");
-      required(/periode|date de prestation|date (?:de |d[e'] ?)?livraison|acompte (?:recu|verse)|service date|billing period/.test(text), "service_date", "Verify the stated delivery, service period or advance date.");
+      required(/periode|date de prestation|prestation ou frais du|date (?:de |d[e'] ?)?livraison|acompte (?:recu|verse)|service date|billing period/.test(text), "service_date", "Verify the stated delivery, service period or advance date.");
       if (treatment === "Franchise" || /\b293\s*b\b|\bl\.?\s*223\b/.test(text)) {
         const old = /\b293\s*b\b/.test(text);
         const current = /\bl\.?\s*223(?:-3)?\b/.test(text);

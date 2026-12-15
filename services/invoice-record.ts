@@ -5,6 +5,9 @@ import {
 } from "@/lib/invoice-compliance";
 import { PdfService, type InvoicePdfData } from "./pdf.service";
 import { StorageService } from "./storage.service";
+import { billingFindings } from "./contract-billing.service";
+import { calculateInvoiceTotals } from "@/lib/financial";
+import { readRecurringTerms, recurringPeriod } from "@/lib/contract-billing";
 
 export type InvoiceTransaction = { tx: Prisma.TransactionClient; trackFile: (storagePath: string) => void };
 export const itemOrder = [{ position: "asc" }, { createdAt: "asc" }] satisfies Prisma.InvoiceItemOrderByWithRelationInput[];
@@ -52,7 +55,7 @@ export async function invoiceTransaction<T>(work: (transaction: InvoiceTransacti
   }
 }
 
-export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, record: InvoiceRecord, actualIssueDate?: string) {
+export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, record: InvoiceRecord, actualIssueDate?: string, replacingId?: string) {
   const { client, contract, items } = record;
   const issuer = record.issuer ?? (contract?.issuerId ? await tx.invoiceIssuer.findUnique({ where: { id: contract.issuerId } }) : null);
   const invoiceReference = record.purchaseOrder?.trim();
@@ -88,7 +91,25 @@ export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, recor
     siret: registrationDigits(client.siret),
     phone: normalizeBillingPhone(client.phone, client.country),
   };
-  const findings = validateInvoice({ invoice, issuer, client: { ...assignedClient, phone: client.phone }, items, penalty, actualIssueDate });
+  const deduction = record.advanceInvoiceId ? await tx.invoice.findUnique({ where: { id: record.advanceInvoiceId } }) : null;
+  const validatedInvoice = deduction ? { ...invoice, ...calculateInvoiceTotals(items) } : invoice;
+  const findings = validateInvoice({ invoice: validatedInvoice, issuer, client: { ...assignedClient, phone: client.phone }, items, penalty,
+    actualIssueDate, checkLegacyServiceDates: false });
+  if (actualIssueDate) {
+    findings.push(...await billingFindings(tx, record, actualIssueDate, replacingId));
+    if (issuer?.cutoverApprovedAt) {
+      const currentSequence = await tx.invoiceIssuer.findUniqueOrThrow({ where: { id: issuer.id },
+        select: { lastIssueDate: true, sequenceNumber: true, sequencePrefix: true } });
+      if (dateKey(currentSequence.lastIssueDate) > actualIssueDate) {
+        findings.push({ code: "sequence_date", message: "The issue date precedes the last invoice in this issuer’s sequence.", severity: "Error" });
+      } else {
+        const nextNumber = `${currentSequence.sequencePrefix}-${String(currentSequence.sequenceNumber + 1).padStart(6, "0")}`;
+        if (await tx.invoice.findUnique({ where: { invoiceNumber: nextNumber }, select: { id: true } })) {
+          findings.push({ code: "sequence_number", message: "The next legal invoice number already exists. Review the numbering cutover.", severity: "Error" });
+        }
+      }
+    }
+  }
   if (contract && !contract.issuerId) {
     findings.push({ code: "contract_issuer_unknown", message: "Verify and assign the legal issuer on the linked contract.", severity: "Review" });
   } else if (contract?.issuerId && contract.issuerId !== issuer?.id) {
@@ -97,6 +118,9 @@ export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, recor
   if (contractRateConflict) {
     findings.push({ code: "contract_penalty_conflict", message: "The invoice late-payment rate conflicts with the contract. Verify the agreed clause.", severity: "Review" });
   }
+  const recurringTerms = readRecurringTerms(contract?.recurringInvoiceTerms);
+  const schedule = recurringTerms && recurringPeriod(recurringTerms, dateKey(invoice.billingPeriodStart));
+  const contractualDate = schedule?.installments.find(({ slot }) => slot === invoice.installmentSlot)?.date;
   const data: InvoicePdfData = {
     invoice: {
       id: invoice.id, invoiceNumber: invoice.invoiceNumber, issueDate: invoice.issueDate, dueDate: invoice.dueDate,
@@ -105,6 +129,8 @@ export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, recor
       billingPeriodEnd: invoice.billingPeriodEnd, serviceDate: invoice.serviceDate, advancePaymentDate: invoice.advancePaymentDate,
       deliveryAddress: invoice.deliveryAddress, operationType: invoice.operationType, purchaseOrder: invoice.purchaseOrder,
       paymentMethod: invoice.paymentMethod,
+      billingMode: invoice.billingMode,
+      installmentDate: contractualDate,
       showUnitPrice: draft && !isFrench(issuer?.country) ? invoice.showUnitPrice : true,
     },
     company: issuer ? {
@@ -119,11 +145,13 @@ export async function prepareInvoiceDocument(tx: Prisma.TransactionClient, recor
       billingAddress: assignedClient.billingAddress, city: assignedClient.city, postalCode: assignedClient.postalCode, country: assignedClient.country,
       siren: assignedClient.siren, siret: assignedClient.siret, vatNumber: assignedClient.vatNumber, email: assignedClient.email, phone: assignedClient.phone,
     },
-    items: items.map(({ description, quantity, unitPrice, discount, taxRate, total }) => ({ description, quantity, unitPrice, discount, taxRate, total })),
+    items: items.map(({ description, quantity, unitPrice, discount, taxRate, total, performanceDate }) =>
+      ({ description, quantity, unitPrice, discount, taxRate, total, performanceDate: dateKey(performanceDate) || undefined })),
     contract: contract && { title: contract.title, contractNumber: contract.contractNumber },
     legal: {
       vatLegend: invoiceVatLegend(invoice),
       conditions: [...(payment?.conditions ?? []), ...(invoice.vatOnDebits ? ["Option pour le paiement de la taxe d’après les débits"] : [])],
+      ...(deduction && { advanceDeduction: { number: deduction.invoiceNumber, subtotal: deduction.subtotal, tax: deduction.taxAmount, total: deduction.total } }),
     },
   };
   return { data, findings, payment, issuerId: issuer?.id, vatTreatment: invoice.vatTreatment, clientType: client.customerType };

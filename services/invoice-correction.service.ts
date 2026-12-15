@@ -3,6 +3,7 @@ import type { Prisma } from "@prisma/client";
 import db from "@/lib/db";
 import { calculateInvoicePaymentStatus, roundMoney } from "@/lib/financial";
 import { dateKey, frenchDate, InvoiceComplianceError, resolveVatTreatment } from "@/lib/invoice-compliance";
+import { billingAmounts } from "@/lib/contract-billing";
 import { readFullInvoicePdf, readVaultFile } from "@/lib/mcp/document-text";
 import { operationId } from "@/lib/mcp/mutations";
 import { InvoiceIssuanceService } from "./invoice-issuance.service";
@@ -29,6 +30,15 @@ async function proposedCorrection(tx: Prisma.TransactionClient, { originalId, dr
   if (!isDraft(draft) || draft.isArchived || draft.kind !== "Invoice" || !draft.issuerId || draft.clientId !== original.clientId ||
       draft.contractId !== original.contractId || (original.issuerId && draft.issuerId !== original.issuerId)) {
     throw new Error("Choose an active correction draft with the same client, contract and legal issuer.");
+  }
+  if ([original, draft].some(({ billingMode, advanceInvoiceId }) => billingMode === "AdvancePayment" || advanceInvoiceId)) {
+    throw new Error("Review the linked advance and final invoice together before correcting this reconciliation.");
+  }
+  if (original.installmentSlot !== draft.installmentSlot || original.installmentTreatment !== draft.installmentTreatment ||
+      JSON.stringify(billingAmounts(original.items)) !== JSON.stringify(billingAmounts(draft.items)) && original.items.some(({ billingCategory }) => billingCategory) ||
+      (original.installmentSlot != null && (dateKey(original.billingPeriodStart) !== dateKey(draft.billingPeriodStart) ||
+        dateKey(original.billingPeriodEnd) !== dateKey(draft.billingPeriodEnd)))) {
+    throw new Error("Choose a correction draft that preserves the contractual allocation and billing period.");
   }
   const originalPdf = original.pdfUrl && await tx.document.findFirst({
     where: { invoiceId: original.id, type: "Invoice", mimeType: "application/pdf", fileUrl: original.pdfUrl },
@@ -69,7 +79,7 @@ async function proposedCorrection(tx: Prisma.TransactionClient, { originalId, dr
     throw new Error("Reconcile the original payment records before approving this correction.");
   }
   const proposed = { ...draft, operationType: draft.operationType ?? (draft.contractId ? "Services" : null) };
-  const document = await prepareInvoiceDocument(tx, proposed, frenchDate());
+  const document = await prepareInvoiceDocument(tx, proposed, frenchDate(), original.id);
   // The reviewer checks the invoice itself, including legal entities whose details are absent from this database.
   const fingerprint = createHash("sha256").update(JSON.stringify({
     originalId, draftId, rootId, originalHash, invoiceDate: original.issueDate, originalNumber: original.invoiceNumber,
@@ -132,8 +142,8 @@ export class InvoiceCorrectionService {
             ...fields, draftReference: null, invoiceNumber: `DRAFT-${randomUUID()}`, correctionRootId: rootId, kind: "CreditNote",
             subtotal: -draft.subtotal, taxAmount: -draft.taxAmount, total: -draft.total,
             notes: null,
-            items: { create: draft.items.map(({ description, quantity, unitPrice, discount, taxRate, total, position }) => ({
-              description, quantity, unitPrice, discount, taxRate, total: -total, position,
+            items: { create: draft.items.map(({ description, quantity, unitPrice, discount, taxRate, total, position, billingCategory, performanceDate, approvalEvidence }) => ({
+              description, quantity, unitPrice, discount, taxRate, total: -total, position, billingCategory, performanceDate, approvalEvidence,
             })) },
           },
           include: invoiceInclude,
@@ -143,7 +153,7 @@ export class InvoiceCorrectionService {
       }
       const replacement = await InvoiceIssuanceService.finalize({ ...draft, kind: "Replacement" }, context, creditNoteId
         ? `Facture de remplacement de la facture n° ${reference}, après émission d’un avoir intégral.`
-        : `Annule et remplace la facture n° ${reference}`, now);
+        : `Annule et remplace la facture n° ${reference}`, now, original.id);
       const paymentStatus = paid > 0 ? calculateInvoicePaymentStatus(replacement.total, paid, replacement.dueDate, "Issued").status : "Issued";
       const status = paymentStatus === "Overdue" ? "PartiallyPaid" : paymentStatus;
       await tx.invoice.update({

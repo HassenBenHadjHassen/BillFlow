@@ -18,7 +18,7 @@ import { DocumentService } from "@/services/document.service";
 import { getSession } from "@/lib/auth";
 import { POST as apiCreate } from "@/app/api/invoices/route";
 import { PATCH as apiPatch } from "@/app/api/invoices/[id]/route";
-import { POST as apiIssue } from "@/app/api/invoices/[id]/issue/route";
+import { GET as apiDraftCompliance, POST as apiIssue } from "@/app/api/invoices/[id]/issue/route";
 import type { InvoiceInput } from "@/schemas";
 
 vi.mock("@/lib/auth", () => ({ getSession: vi.fn() }));
@@ -150,7 +150,7 @@ describe("French invoice rules", () => {
     expect(legacyDeadline.findings).toContainEqual(expect.objectContaining({ code: "pdf_due_date" }));
   }, 30_000);
 
-  it("supports standard VAT, separate discount amounts, and received advances", async () => {
+  it("supports standard VAT and separate discount amounts and rejects unsupported advance dates", async () => {
     clock("2026-12-15");
     const { data, issuer } = await setup();
     const key = String((12 + 3 * (Number(issuer.siren) % 97)) % 97).padStart(2, "0");
@@ -159,11 +159,17 @@ describe("French invoice rules", () => {
       ...data, vatTreatment: "Standard", advancePaymentDate: "2026-12-14", billingPeriodStart: null, billingPeriodEnd: null,
       items: [{ description: "Advance payment", quantity: 2, unitPrice: 200, discount: 50, taxRate: 20 }],
     });
+    expect(await InvoiceService.draftFindings(draft.id)).toEqual(expect.arrayContaining([expect.objectContaining({ code: "advance_mode" })]));
+    await expect(InvoiceIssuanceService.issue(draft.id)).rejects.toThrow("actual receipt");
+    await InvoiceService.updateDraft(draft.id, {
+      advancePaymentDate: null, serviceDate: "2026-12-14",
+      items: [{ description: "Delivered consulting services", quantity: 2, unitPrice: 200, discount: 50, taxRate: 20 }],
+    });
     const issued = await InvoiceIssuanceService.issue(draft.id);
     expect(issued).toMatchObject({ subtotal: 350, taxAmount: 70, total: 420 });
     const { text } = await readFullInvoicePdf((await originalPdf(issued.id)).buffer);
     expect(text).toContain("Remise HT");
-    expect(text).toContain("Acompte reçu le");
+    expect(text).toContain("Date de prestation");
     expect(text).toContain("TVA 20 %");
   });
 
@@ -180,8 +186,10 @@ describe("French invoice rules", () => {
     expect(created.status).toBe(200);
     const { id } = await created.json();
     const context = { params: Promise.resolve({ id }) };
+    const preview = await apiDraftCompliance(new Request("https://billflow.example/api/invoices"), context);
     const failed = await apiIssue(request("POST", { confirmed: true }), context);
     expect(failed.status).toBe(422);
+    expect(await preview.json()).toEqual(await failed.clone().json());
     expect(await failed.json()).toMatchObject({ findings: expect.arrayContaining([expect.objectContaining({ code: "service_date" })]) });
     expect((await apiPatch(request("PATCH", { serviceDate: "2026-12-14" }), context)).status).toBe(200);
     const issueKey = randomUUID();

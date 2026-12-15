@@ -1,5 +1,6 @@
 import db from "@/lib/db";
-import { invoiceLedgerStatus, revenueInvoices } from "@/lib/invoice-accounting";
+import { invoiceLedgerStatus, pendingAdvanceReceipts, revenueInvoices } from "@/lib/invoice-accounting";
+import { monthlyContractAmount } from "@/lib/contract-billing";
 import {
   startOfMonth,
   endOfMonth,
@@ -21,17 +22,23 @@ export class DashboardService {
     const yearEnd = endOfYear(now);
 
     // 1. Fetch payments for Revenue This Month and This Year
-    const [paymentsThisMonth, paymentsThisYear, taxSettings] = await Promise.all([
-      db.payment.findMany({
+    const [registeredMonth, registeredYear, taxSettings, pendingAdvances, allInvoices] = await db.$transaction((tx) => Promise.all([
+      tx.payment.findMany({
         where: { paymentDate: { gte: monthStart, lte: monthEnd } },
         select: { amount: true, invoice: { select: { currency: true } } },
       }),
-      db.payment.findMany({
+      tx.payment.findMany({
         where: { paymentDate: { gte: yearStart, lte: yearEnd } },
         select: { amount: true },
       }),
-      db.companySettings.findFirst({ select: { estimatedTaxRate: true, defaultCurrency: true } }),
-    ]);
+      tx.companySettings.findFirst({ select: { estimatedTaxRate: true, defaultCurrency: true } }),
+      pendingAdvanceReceipts(tx),
+      tx.invoice.findMany({ where: revenueInvoices, include: {
+        payments: { select: { amount: true } }, client: { select: { companyName: true } },
+      } }),
+    ]));
+    const paymentsThisMonth = [...registeredMonth, ...pendingAdvances.filter(({ paymentDate }) => paymentDate >= monthStart && paymentDate <= monthEnd)];
+    const paymentsThisYear = [...registeredYear, ...pendingAdvances.filter(({ paymentDate }) => paymentDate >= yearStart && paymentDate <= yearEnd)];
 
     const revenueThisMonth = roundMoney(paymentsThisMonth.reduce((sum, p) => sum + p.amount, 0));
     const revenueThisYear = roundMoney(paymentsThisYear.reduce((sum, p) => sum + p.amount, 0));
@@ -54,14 +61,6 @@ export class DashboardService {
     }
 
     // 2. Fetch all active invoices to compute Outstanding and Overdue
-    const allInvoices = await db.invoice.findMany({
-      where: revenueInvoices,
-      include: {
-        payments: { select: { amount: true } },
-        client: { select: { companyName: true } },
-      },
-    });
-
     let outstandingRevenue = 0;
     let overdueRevenue = 0;
     let overdueCount = 0;
@@ -75,6 +74,10 @@ export class DashboardService {
     };
 
     const clientRevenueMap: Record<string, number> = {};
+    for (const { invoice, amount } of pendingAdvances) {
+      const name = invoice.client.companyName;
+      clientRevenueMap[name] = (clientRevenueMap[name] || 0) + amount;
+    }
 
     for (const inv of allInvoices) {
       const paid = inv.payments.reduce((s, p) => s + p.amount, 0);
@@ -105,20 +108,10 @@ export class DashboardService {
         isArchived: false,
         status: "Active",
       },
-      select: { amount: true, billingFrequency: true },
+      select: { amount: true, billingFrequency: true, recurringInvoiceTerms: true },
     });
 
-    let monthlyContractedRevenue = 0;
-    for (const c of activeContracts) {
-      if (c.billingFrequency === "Monthly") {
-        monthlyContractedRevenue += c.amount;
-      } else if (c.billingFrequency === "Quarterly") {
-        monthlyContractedRevenue += c.amount / 3;
-      } else if (c.billingFrequency === "Yearly") {
-        monthlyContractedRevenue += c.amount / 12;
-      }
-    }
-    monthlyContractedRevenue = roundMoney(monthlyContractedRevenue);
+    const monthlyContractedRevenue = roundMoney(activeContracts.reduce((sum, contract) => sum + monthlyContractAmount(contract), 0));
 
     // 4. Last 12 Months Revenue Trend
     const monthlyTrend: Array<{ month: string; revenue: number; invoiced: number }> = [];
@@ -128,20 +121,21 @@ export class DashboardService {
       const mEnd = endOfMonth(mDate);
       const label = format(mDate, "MMM yyyy");
 
-      const [monthPayments, monthInvoices] = await Promise.all([
-        db.payment.aggregate({
+      const [monthPayments, monthInvoices, monthAdvances] = await db.$transaction((tx) => Promise.all([
+        tx.payment.aggregate({
           where: { paymentDate: { gte: mStart, lte: mEnd } },
           _sum: { amount: true },
         }),
-        db.invoice.aggregate({
+        tx.invoice.aggregate({
           where: { ...revenueInvoices, issueDate: { gte: mStart, lte: mEnd } },
           _sum: { total: true },
         }),
-      ]);
+        pendingAdvanceReceipts(tx, { gte: mStart, lte: mEnd }),
+      ]));
 
       monthlyTrend.push({
         month: label,
-        revenue: roundMoney(monthPayments._sum.amount || 0),
+        revenue: roundMoney((monthPayments._sum.amount || 0) + monthAdvances.reduce((sum, receipt) => sum + receipt.amount, 0)),
         invoiced: roundMoney(monthInvoices._sum.total || 0),
       });
     }

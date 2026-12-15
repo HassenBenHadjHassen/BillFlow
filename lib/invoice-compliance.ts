@@ -196,6 +196,7 @@ export function validateInvoice(input: {
   items: ComplianceItem[];
   penalty?: PenaltyPeriod;
   actualIssueDate?: string;
+  checkLegacyServiceDates?: boolean;
 }) {
   const { invoice, issuer, client, items, penalty, actualIssueDate } = input;
   const findings: ComplianceFinding[] = [];
@@ -226,10 +227,10 @@ export function validateInvoice(input: {
   const advance = dateKey(invoice.advancePaymentDate);
   const start = dateKey(invoice.billingPeriodStart);
   const end = dateKey(invoice.billingPeriodEnd);
-  if ((!service && !advance && !(start && end)) || Boolean(start) !== Boolean(end) || (start && end < start)) {
+  if (input.checkLegacyServiceDates !== false && ((!service && !advance && !(start && end)) || Boolean(start) !== Boolean(end) || (start && end < start))) {
     add("service_date", "Enter the actual service date, a complete service period, or the date the advance was received.");
   }
-  if (actualIssueDate && (service > actualIssueDate || advance > actualIssueDate || (!advance && end > actualIssueDate))) {
+  if (input.checkLegacyServiceDates !== false && actualIssueDate && (service > actualIssueDate || advance > actualIssueDate || (!advance && end > actualIssueDate))) {
     add("future_service", "Confirm the service period has ended or the advance has been received before issuance.");
   }
   if (invoice.purchaseOrderRequired == null && !invoice.purchaseOrder?.trim()) add("purchase_order_applicability", "Confirm whether the customer issued a purchase order.");

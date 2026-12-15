@@ -1,6 +1,7 @@
 import { PDFDocument, rgb, StandardFonts, type PDFFont, type PDFPage } from "pdf-lib";
 import { createHash, randomUUID } from "node:crypto";
 import { formatCurrency, roundMoney } from "@/lib/financial";
+import { dateKey } from "@/lib/invoice-compliance";
 import {
   getInvoiceLogo, getInvoiceVatNotice, invoiceBankDetails, invoiceBillingDetails,
   invoiceFooter, invoiceLabels, invoicePaper, invoicePartyBlock, type InvoiceCompany, type InvoiceParty,
@@ -32,6 +33,8 @@ export interface InvoicePdfData {
     operationType?: string | null;
     deliveryAddress?: string | null;
     kind?: string;
+    billingMode?: string | null;
+    installmentDate?: string;
   };
   client: InvoiceParty;
   contract?: { title: string; contractNumber: string } | null;
@@ -42,9 +45,11 @@ export interface InvoicePdfData {
     taxRate: number;
     total: number;
     discount?: number;
+    performanceDate?: string | Date | null;
   }>;
   company: InvoiceCompany;
-  legal?: { vatLegend: string | null; conditions: string[]; correctionNotice?: string };
+  legal?: { vatLegend: string | null; conditions: string[]; correctionNotice?: string;
+    advanceDeduction?: { number: string; subtotal: number; tax: number; total: number } };
 }
 
 function pdfColor(hex: string) {
@@ -102,11 +107,13 @@ function wrap(text: string, font: PDFFont, size: number, width: number): string[
 }
 
 export class PdfService {
-  static async generateInvoicePdf(data: InvoicePdfData, kind: "invoice" | "quote" = "invoice"): Promise<Uint8Array> {
+  static async generateInvoicePdf(data: InvoicePdfData, kind: "invoice" | "quote" | "paymentRequest" = "invoice"): Promise<Uint8Array> {
     const { invoice, company, client, contract } = data;
     const doc = await PDFDocument.create();
     const isQuote = kind === "quote";
-    const title = isQuote ? "Devis" : invoice.status === "Draft" ? "Brouillon de facture" : invoice.kind === "CreditNote" ? "Avoir" : "Facture";
+    const request = kind === "paymentRequest";
+    const title = request ? "Demande de versement contractuel" : isQuote ? "Devis" : invoice.status === "Draft" ?
+      "Brouillon de facture" : invoice.kind === "CreditNote" ? "Avoir" : invoice.billingMode === "AdvancePayment" ? "Facture d’acompte" : "Facture";
     doc.setTitle(title + " " + invoice.invoiceNumber);
     const regular = await doc.embedFont(StandardFonts.Helvetica);
     const bold = await doc.embedFont(StandardFonts.HelveticaBold);
@@ -196,7 +203,13 @@ export class PdfService {
     const billingFields = isQuote ? [
       { label: "Date d’émission", value: invoice.issueDate.toISOString().slice(0, 10), emphasis: true },
       { label: "Valable jusqu’au", value: invoice.dueDate.toISOString().slice(0, 10), emphasis: true },
-    ] : invoiceBillingDetails(invoice, company, contract);
+    ] : request ? [
+      { label: "Date de la demande", value: invoice.issueDate.toISOString().slice(0, 10), emphasis: true },
+      { label: "Échéance contractuelle", value: invoice.installmentDate ?? invoice.dueDate.toISOString().slice(0, 10), emphasis: false },
+      ...invoiceBillingDetails(invoice, company, contract).filter(({ label }) => !/émission|règlement|échéance/i.test(label)),
+    ] : [...invoiceBillingDetails(invoice, company, contract), ...(invoice.installmentDate ? [
+      { label: "Date de l’échéance contractuelle", value: invoice.installmentDate, emphasis: false },
+    ] : [])];
     const billingLines = billingFields.flatMap(({ label, value, emphasis }): CardLine[] => {
       const prefix = label + " : ";
       if (emphasis) return [{ value, prefix, size: detailSize, font: bold, color: ink }];
@@ -206,7 +219,7 @@ export class PdfService {
     const cards = [
       { heading: invoiceLabels.issuer, lines: partyLines(invoicePartyBlock(company)) },
       { heading: invoiceLabels.client, lines: partyLines(invoicePartyBlock(client)) },
-      { heading: isQuote ? "Détails du devis" : invoiceLabels.billing, lines: billingLines },
+      { heading: request ? "Demande de versement" : isQuote ? "Détails du devis" : invoiceLabels.billing, lines: billingLines },
     ];
     const cardRows = Math.max(...cards.map((card) => card.lines.length));
     let cardOffset = 0;
@@ -256,6 +269,7 @@ export class PdfService {
 
     const describe = (item: InvoicePdfData["items"][number]) => [
       item.description,
+      item.performanceDate ? "Prestation ou frais du " + dateKey(item.performanceDate) : null,
       item.discount ? "Remise HT : " + money(item.discount) : null,
       data.legal && item.taxRate > 0 ? "TVA : " + item.taxRate + " %" : null,
     ].filter(Boolean).join("\n");
@@ -301,23 +315,30 @@ export class PdfService {
       taxGroups.set(item.taxRate, group);
     }
     const groups = [...taxGroups].sort(([left], [right]) => left - right);
-    const totalsHeight = 67 + groups.length * 13;
+    const deduction = data.legal?.advanceDeduction;
+    const totalsHeight = 67 + groups.length * 13 + (deduction ? 26 : 0);
     ensureSpace(totalsHeight);
     const totalsWidth = groups.length ? 300 : 220;
     const totalsX = right - totalsWidth;
     panel(totalsX, y, totalsWidth, totalsHeight);
     draw(invoiceLabels.subtotal, totalsX + 9, y - 18, 8.5, regular, text);
-    aligned(money(invoice.subtotal), totalX, y - 18, 8.5, { font: bold, width: 99 });
+    aligned(money(roundMoney(invoice.subtotal + (deduction?.subtotal ?? 0))), totalX, y - 18, 8.5, { font: bold, width: 99 });
     draw(data.legal ? "Total TVA :" : "TVA (" + invoice.taxRate + "%) :", totalsX + 9, y - 31, 8.5, regular, text);
-    aligned(money(invoice.taxAmount), totalX, y - 31, 8.5, { font: bold, width: 99 });
+    aligned(money(roundMoney(invoice.taxAmount + (deduction?.tax ?? 0))), totalX, y - 31, 8.5, { font: bold, width: 99 });
     groups.forEach(([rate, group], index) => {
       const baseline = y - 44 - index * 13;
       draw(`TVA ${rate} % sur ${money(group.base)} HT`, totalsX + 9, baseline, 8.5, regular, text);
       aligned(money(group.tax), totalX, baseline, 8.5, { width: 99 });
     });
-    const extra = groups.length * 13;
+    const offset = groups.length * 13;
+    if (deduction) {
+      draw("Acompte facturé et reçu (TTC)", totalsX + 9, y - 44 - offset, 8.5, regular, text);
+      aligned(money(-deduction.total), totalX, y - 44 - offset, 8.5, { width: 99 });
+      draw(`HT ${money(deduction.subtotal)} · TVA ${money(deduction.tax)}`, totalsX + 9, y - 57 - offset, 8, regular, muted);
+    }
+    const extra = offset + (deduction ? 26 : 0);
     line(y - 40 - extra, totalsX + 9, totalX, divider, 0.85);
-    draw(isQuote ? "Total du devis :" : invoice.kind === "CreditNote" ? "Total de l’avoir :" : invoiceLabels.net, totalsX + 9, y - 56 - extra, 10, bold);
+    draw(request ? "Montant demandé" : isQuote ? "Total du devis :" : invoice.kind === "CreditNote" ? "Total de l’avoir :" : invoiceLabels.net, totalsX + 9, y - 56 - extra, 10, bold);
     aligned(money(invoice.total), totalX, y - 56 - extra, 11, { font: bold, color: accent, width: 99 });
     y -= totalsHeight;
 
@@ -366,7 +387,8 @@ export class PdfService {
       }
     }
 
-    const notes = [data.legal?.correctionNotice, ...(data.legal?.conditions ?? []),
+    const notes = [deduction && `Déduction de la facture d’acompte n° ${deduction.number}.`,
+      data.legal?.correctionNotice, ...(data.legal?.conditions ?? []),
       isQuote ? invoice.notes : invoice.notes ?? company.invoiceNotes].filter(Boolean).join("\n");
     if (notes?.trim()) {
       y -= 18;
