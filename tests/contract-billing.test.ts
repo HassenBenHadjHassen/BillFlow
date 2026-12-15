@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import db from "@/lib/db";
 import { recurringPeriod, RecurringTermsSchema } from "@/lib/contract-billing";
@@ -71,6 +72,28 @@ describe("contract installment billing", () => {
     expect(recurringPeriod(weekly, "2026-12-08")).toMatchObject({ start: "2026-12-08", end: "2026-12-14" });
     expect(recurringPeriod({ ...weekly, frequency: "Custom", periodDays: 10 }, "2026-12-20")).toMatchObject({ start: "2026-12-11", end: "2026-12-20" });
     expect(RecurringTermsSchema.safeParse({ ...terms, advanceEligibilityEvidence: undefined }).success).toBe(false);
+  });
+
+  it("reads draft readiness and its installment plan concurrently while a SQLite writer is active", async () => {
+    const { contract } = await fixture();
+    const periodDay = "2026-12-01";
+    const draft = await InvoiceService.prepareInstallment({
+      contractId: contract.id, periodDay, slot: 1, changes: { serviceApprovalEvidence: approved },
+    });
+    const writer = new DatabaseSync(process.env.DATABASE_URL!.slice("file:".length));
+    try {
+      writer.exec("BEGIN IMMEDIATE");
+      writer.prepare('UPDATE "Contract" SET "paymentTerms" = ? WHERE "id" = ?').run(14, contract.id);
+      const [findings, plan] = await Promise.all([
+        InvoiceService.draftFindings(draft.id),
+        getInstallmentPlan(contract.id, periodDay),
+      ]);
+      expect(findings).toEqual([]);
+      expect(plan).toMatchObject({ paymentTerms: 7, remaining: 1000 });
+    } finally {
+      writer.close();
+    }
+    expect(await db.invoice.findUnique({ where: { id: draft.id } })).toMatchObject({ status: "Draft", issuedAt: null });
   });
 
   it("issues €600 and €500 against the two €500 defaults with no fabricated receipts", async () => {

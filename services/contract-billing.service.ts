@@ -94,18 +94,17 @@ export async function reviewHistoricalInstallment(tx: Prisma.TransactionClient, 
 }
 
 export async function getInstallmentPlan(contractId: string, day: string) {
-  return db.$transaction(async (tx) => {
-    const contract = await tx.contract.findUniqueOrThrow({ where: { id: contractId } });
-    const plan = await installmentPlan(tx, contract, day);
-    if (!plan) throw new Error("Choose a date covered by reviewed recurring invoice terms.");
-    const requests = await tx.contractPaymentRequest.findMany({
-      where: { contractId, installmentKey: { startsWith: installmentKey(contractId, plan.start, "") } },
-      select: { id: true, reference: true, invoiceId: true, installmentKey: true, receiptDate: true },
-    });
-    return { ...plan, contractId, clientId: contract.clientId, issuerId: contract.issuerId,
-      vatTreatment: contract.vatTreatment, paymentMethod: contract.paymentMethod, paymentTerms: contract.paymentTerms,
-      previewIssueDate: frenchDate(), previewDueDate: addBillingDays(frenchDate(), contract.paymentTerms), requests };
+  const contract = await db.contract.findUniqueOrThrow({ where: { id: contractId } });
+  const plan = await installmentPlan(db, contract, day);
+  if (!plan) throw new Error("Choose a date covered by reviewed recurring invoice terms.");
+  const requests = await db.contractPaymentRequest.findMany({
+    where: { contractId, installmentKey: { startsWith: installmentKey(contractId, plan.start, "") } },
+    select: { id: true, reference: true, invoiceId: true, installmentKey: true, receiptDate: true },
   });
+  const previewIssueDate = frenchDate();
+  return { ...plan, contractId, clientId: contract.clientId, issuerId: contract.issuerId,
+    vatTreatment: contract.vatTreatment, paymentMethod: contract.paymentMethod, paymentTerms: contract.paymentTerms,
+    previewIssueDate, previewDueDate: addBillingDays(previewIssueDate, contract.paymentTerms), requests };
 }
 
 export function installmentKey(contractId: string, start: string, slot: number | "") {

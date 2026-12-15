@@ -539,12 +539,11 @@ export class InvoiceService {
   }
 
   static async previewDraft(id: string) {
-    return db.$transaction(async (tx) => {
-      const invoice = await tx.invoice.findUniqueOrThrow({ where: { id }, include: invoiceInclude });
-      if (!isDraft(invoice) || invoice.isArchived) throw new Error("Choose an active draft. Use the historical audit for issued invoices.");
-      const { findings } = await prepareInvoiceDocument(tx, invoice, frenchDate());
-      return { invoice, findings };
-    });
+    // Preview reads can run alongside SQLite writers. Issuance revalidates in its write transaction.
+    const invoice = await db.invoice.findUniqueOrThrow({ where: { id }, include: invoiceInclude });
+    if (!isDraft(invoice) || invoice.isArchived) throw new Error("Choose an active draft. Use the historical audit for issued invoices.");
+    const { findings } = await prepareInvoiceDocument(db, invoice, frenchDate());
+    return { invoice, findings };
   }
 
   static async draftFindings(id: string) {
