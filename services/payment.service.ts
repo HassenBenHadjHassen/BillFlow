@@ -79,6 +79,7 @@ export class PaymentService {
 
       if (!payment) throw new Error("Payment not found");
       if (payment.invoice.billingMode === "AdvancePayment") throw new Error("Review the linked contractual advance before changing its reconciled receipt.");
+      if (payment.invoice.isArchived) throw new Error("Restore the invoice before changing its payments.");
       if (payment.invoice.status === "Superseded") throw new Error("This payment is part of an approved correction and must be retained.");
 
       // Delete payment
@@ -132,6 +133,7 @@ export class PaymentService {
 
       if (!payment) throw new Error("Payment not found");
       if (payment.invoice.billingMode === "AdvancePayment") throw new Error("Review the linked contractual advance before changing its reconciled receipt.");
+      if (payment.invoice.isArchived) throw new Error("Restore the invoice before changing its payments.");
       if (payment.invoice.status === "Superseded") throw new Error("This payment is part of an approved correction and its receipt date is retained.");
 
       const updatedPayment = await tx.payment.update({

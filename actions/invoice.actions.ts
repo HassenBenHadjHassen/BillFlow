@@ -137,12 +137,17 @@ export async function regeneratePdfAction(invoiceId: string) {
   }
 }
 
-export async function archiveInvoiceAction(id: string) {
-  await requireAuth();
+export async function setInvoiceTrashAction(id: string, inTrash: boolean) {
+  const user = await requireAuth();
+  if (typeof inTrash !== "boolean") return { success: false, error: "Choose whether to delete or restore this invoice." };
   try {
-    await InvoiceService.archiveInvoice(id);
+    const invoice = await InvoiceService.setInvoiceTrash(id, inTrash, { id: user.id, source: "dashboard" });
+    revalidatePath(`/invoices/${id}`);
     revalidatePath("/invoices");
+    revalidatePath(`/clients/${invoice.clientId}`);
+    if (invoice.contractId) revalidatePath(`/contracts/${invoice.contractId}`);
     revalidatePath("/dashboard");
+    revalidatePath("/recurring");
     return { success: true };
   } catch (err: unknown) {
     return { success: false, error: (err as Error).message };

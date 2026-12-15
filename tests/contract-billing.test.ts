@@ -96,6 +96,18 @@ describe("contract installment billing", () => {
     expect(await db.invoice.findUnique({ where: { id: draft.id } })).toMatchObject({ status: "Draft", issuedAt: null });
   });
 
+  it("allows a trashed installment draft to be replaced and prevents restoring competing drafts", async () => {
+    const { contract } = await fixture();
+    const input = { contractId: contract.id, periodDay: "2026-12-01", slot: 1 };
+    const original = await InvoiceService.prepareInstallment(input);
+    await InvoiceService.setInvoiceTrash(original.id, true, actor);
+    const replacement = await InvoiceService.prepareInstallment(input);
+    expect(replacement.id).not.toBe(original.id);
+    await expect(InvoiceService.setInvoiceTrash(original.id, false, actor)).rejects.toThrow("An active draft already exists");
+    await InvoiceService.setInvoiceTrash(replacement.id, true, actor);
+    await expect(InvoiceService.setInvoiceTrash(original.id, false, actor)).resolves.toMatchObject({ isArchived: false });
+  });
+
   it("issues €600 and €500 against the two €500 defaults with no fabricated receipts", async () => {
     const { contract, issuer } = await fixture();
     const first = await InvoiceService.prepareInstallment({ contractId: contract.id, periodDay: "2026-12-01", slot: 1,
@@ -176,6 +188,7 @@ describe("contract installment billing", () => {
     await db.$transaction((tx) => reviewHistoricalInstallment(tx, { invoiceId: historical.id, periodDay: "2026-12-15", slot: 1, amount: 500, evidence: approved }, actor));
     expect(await db.invoice.findUnique({ where: { id: historical.id } })).toEqual(historical);
     const request = await createContractPaymentRequest(priority.id, actor);
+    await expect(InvoiceService.setInvoiceTrash(priority.id, true, actor)).rejects.toThrow("linked contractual payment request");
     expect((await createContractPaymentRequest(priority.id, actor)).id).toBe(request.id);
     const pdf = await paymentRequestPdf(request.id);
     const contents = await readFullInvoicePdf(Buffer.from(pdf.pdf));

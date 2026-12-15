@@ -5,12 +5,13 @@ import { InvoicesClient } from "@/components/invoices/invoices-client";
 
 export const dynamic = "force-dynamic";
 
-export default async function InvoicesPage() {
+export default async function InvoicesPage({ searchParams }: { searchParams: Promise<{ view?: string }> }) {
+  const trash = (await searchParams).view === "trash";
   const [invoices, clients, contracts] = await Promise.all([
-    InvoiceService.getInvoices(),
-    ClientService.getClients(),
-    ContractService.getContracts(),
+    InvoiceService.getInvoices({ archivedOnly: trash }),
+    trash ? [] : ClientService.getClients(),
+    trash ? [] : ContractService.getContracts(),
   ]);
 
-  return <InvoicesClient initialInvoices={invoices} clients={clients} contracts={contracts} />;
+  return <InvoicesClient key={trash ? "trash" : "active"} initialInvoices={invoices} clients={clients} contracts={contracts} trash={trash} />;
 }

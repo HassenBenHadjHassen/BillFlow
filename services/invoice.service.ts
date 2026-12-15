@@ -6,10 +6,12 @@ import { dateKey, frenchDate, resolveVatTreatment } from "@/lib/invoice-complian
 import { addBillingDays, readRecurringTerms } from "@/lib/contract-billing";
 import { effectiveBilling } from "@/lib/billing-preferences";
 import { installmentPlan } from "./contract-billing.service";
-import { operationId } from "@/lib/mcp/mutations";
+import { BillFlowActionError, operationId } from "@/lib/mcp/mutations";
 import { InvoiceIssuanceService } from "./invoice-issuance.service";
 import { invoiceInclude, invoiceTransaction, isDraft, itemOrder, persistInvoicePdf, prepareInvoiceDocument, resolveInvoiceContext, type InvoiceTransaction } from "./invoice-record";
 import { StorageService } from "./storage.service";
+import type { Prisma } from "@prisma/client";
+import { auditConfiguration, type ConfigurationActor } from "./configuration-audit.service";
 
 function prepareItems(input: InvoiceInput["items"], treatment?: string | null, defaultRate?: number | null) {
   const items = input.map((item, position) => ({
@@ -61,14 +63,13 @@ export class InvoiceService {
     contractId?: string;
     status?: string;
     showArchived?: boolean;
+    archivedOnly?: boolean;
+    offset?: number;
+    limit?: number;
   }) {
-    const where: {
-      isArchived?: boolean;
-      clientId?: string;
-      contractId?: string;
-      status?: string;
-    } = {
-      isArchived: filters?.showArchived ? undefined : false,
+    const where: Prisma.InvoiceWhereInput = {
+      isArchived: filters?.archivedOnly ? true : filters?.showArchived ? undefined : false,
+      ...(filters?.archivedOnly && { AND: { status: { in: ["Draft", "Cancelled"] } } }),
     };
 
     if (filters?.clientId) where.clientId = filters.clientId;
@@ -77,7 +78,9 @@ export class InvoiceService {
 
     const invoices = await db.invoice.findMany({
       where,
-      orderBy: { issueDate: "desc" },
+      orderBy: [{ issueDate: "desc" }, { id: "desc" }],
+      skip: filters?.offset,
+      take: filters?.limit,
       include: {
         client: true,
         contract: true,
@@ -623,14 +626,31 @@ export class InvoiceService {
     return invoice.pdfUrl;
   }
 
-  static async archiveInvoice(id: string) {
-    return db.$transaction(async (tx) => {
-      const invoice = await tx.invoice.findUniqueOrThrow({ where: { id }, include: invoiceInclude });
-      if (!isDraft(invoice)) throw new Error("Only drafts can be archived. Use the correction workflow for issued invoices.");
-      if (await tx.contractPaymentRequest.findUnique({ where: { invoiceId: id }, select: { id: true } })) {
-        throw new Error("Review the linked contractual payment request before archiving this draft.");
+  static async setInvoiceTrash(id: string, inTrash: boolean, actor: ConfigurationActor, transaction?: InvoiceTransaction) {
+    const change = async ({ tx }: InvoiceTransaction) => {
+      const invoice = await tx.invoice.findUnique({ where: { id }, select: {
+        id: true, invoiceNumber: true, status: true, isArchived: true, clientId: true, contractId: true, issuedAt: true,
+        installmentSlot: true, billingPeriodStart: true, paymentRequest: { select: { id: true } },
+        _count: { select: { payments: true } },
+      } });
+      if (!invoice || (invoice.status !== "Cancelled" && !isDraft(invoice))) {
+        throw new BillFlowActionError("Choose an unissued draft or a cancelled invoice.");
       }
-      return tx.invoice.update({ where: { id }, data: { isArchived: true } });
-    });
+      if (invoice.isArchived === inTrash) return invoice;
+      if (inTrash && isDraft(invoice) && invoice.paymentRequest) {
+        throw new BillFlowActionError("Review the linked contractual payment request before moving this draft to Trash.");
+      }
+      if (!inTrash && isDraft(invoice) && invoice.contractId && invoice.installmentSlot && invoice.billingPeriodStart &&
+          await tx.invoice.findFirst({ where: { id: { not: id }, status: "Draft", isArchived: false,
+            contractId: invoice.contractId, installmentSlot: invoice.installmentSlot, billingPeriodStart: invoice.billingPeriodStart },
+          select: { id: true } })) {
+        throw new BillFlowActionError("An active draft already exists for this installment. Review it before restoring this draft.");
+      }
+      await tx.invoice.update({ where: { id }, data: { isArchived: inTrash } });
+      await auditConfiguration(tx, actor, inTrash ? "move_invoice_to_trash" : "restore_invoice", id,
+        { isArchived: invoice.isArchived }, { isArchived: inTrash });
+      return { ...invoice, isArchived: inTrash };
+    };
+    return transaction ? change(transaction) : invoiceTransaction(change);
   }
 }

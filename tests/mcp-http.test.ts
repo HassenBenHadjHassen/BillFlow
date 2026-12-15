@@ -297,9 +297,10 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
     "list_invoice_issuers", "get_invoice_audit", "preview_invoice_correction", "get_invoice_correction_history",
     "get_application_settings", "get_configuration_schema", "get_effective_configuration", "get_configuration_history", "preview_configuration_changes",
     "get_invoice_issuer", "get_client", "get_contract_invoice_terms", "list_payment_rate_periods", "preview_numbering_cutover", "check_configuration_readiness",
-    "preview_invoice", "get_payment_request", "list_recurring_draft_schedules", "preview_invoice_reminder",
+    "preview_invoice", "list_trashed_invoices", "get_payment_request", "list_recurring_draft_schedules", "preview_invoice_reminder",
     "configure_recurring_draft_schedule", "prepare_recurring_draft", "classify_document",
-    "create_contract", "update_contract", "create_client", "create_invoice", "update_invoice", "apply_invoice_correction", "regenerate_draft_invoice_pdf", "issue_invoice",
+    "create_contract", "update_contract", "create_client", "create_invoice", "update_invoice", "set_invoice_trash",
+    "apply_invoice_correction", "regenerate_draft_invoice_pdf", "issue_invoice",
     "create_replacement_invoice", "create_credit_note", "create_quote", "prepare_installment_invoice", "create_contract_payment_request",
     "record_contract_advance", "review_historical_installment", "record_payment", "send_invoice", "upload_document",
     "apply_configuration_changes", "create_invoice_issuer", "update_invoice_issuer", "update_client", "update_contract_invoice_terms",
@@ -314,12 +315,12 @@ it("exchanges a PKCE code once, authenticates Streamable HTTP, and rotates refre
   ]);
   const confirmations = new Set([
     "configure_recurring_draft_schedule", "prepare_recurring_draft", "classify_document", "create_contract", "update_contract", "apply_invoice_correction",
-    "create_client", "create_invoice", "update_invoice", "regenerate_draft_invoice_pdf", "issue_invoice",
+    "create_client", "create_invoice", "update_invoice", "set_invoice_trash", "regenerate_draft_invoice_pdf", "issue_invoice",
     "prepare_installment_invoice", "create_contract_payment_request", "record_contract_advance", "review_historical_installment",
     "create_replacement_invoice", "create_credit_note", "send_invoice", ...configurationWrites,
   ]);
   const writes = result.tools.filter((tool: { annotations: { readOnlyHint: boolean } }) => !tool.annotations.readOnlyHint);
-  expect(writes).toHaveLength(33);
+  expect(writes).toHaveLength(34);
   for (const { name, inputSchema, _meta } of writes) {
     expect(_meta.securitySchemes).toEqual([{ type: "oauth2", scopes: [MCP_SCOPE, MCP_WRITE_SCOPE] }]);
     expect(inputSchema.additionalProperties, name).toBe(false);
@@ -413,7 +414,8 @@ it("creates records with write consent, replays writes safely, and reads the res
     address: "1 rue du test", postalCode: "75001", city: "Paris", siren: "732829320", siret: "73282932000074",
     earlyDiscount: "néant", paymentMethod: "BankTransfer", sequencePrefix: `MCP-${suffix.toUpperCase()}`, cutoverApprovedAt: new Date("2026-12-15"),
   } });
-  const operations = ["create_client", "create_invoice", "update_invoice", "issue_invoice", "create_quote", "upload_document", "record_payment"];
+  const operations = ["create_client", "create_invoice", "update_invoice", "move-draft-to-trash",
+    "restore-draft", "issue_invoice", "create_quote", "upload_document", "record_payment"];
   let invoiceId: string | undefined;
   try {
     const clients = await call("list_clients", { query: suffix });
@@ -433,6 +435,14 @@ it("creates records with write consent, replays writes safely, and reads the res
       items: [...items, { description: "Review", quantity: 1, unitPrice: 50 }],
     } })).toMatchObject({ id: invoiceId, status: "Draft", total: 300 });
     expect(await db.document.count({ where: { invoiceId, type: "Invoice", isArchived: false } })).toBe(1);
+    const trash = { requestId: request("move-draft-to-trash"), invoiceId, action: "trash", confirmed: true };
+    await call("set_invoice_trash", { ...trash, confirmed: false }, true);
+    const moved = await call("set_invoice_trash", trash);
+    expect(moved).toMatchObject({ id: invoiceId, inTrash: true });
+    expect(await call("set_invoice_trash", trash)).toEqual(moved);
+    expect((await call("list_trashed_invoices", {})).invoices).toContainEqual(expect.objectContaining({ id: invoiceId }));
+    expect(await call("set_invoice_trash", { ...trash, requestId: request("restore-draft"), action: "restore" }))
+      .toMatchObject({ id: invoiceId, inTrash: false });
 
     const quote = await call("create_quote", { requestId: request("create_quote"), clientId: client.id,
       issueDate: "2032-05-01", validUntil: "2032-06-01", currency: "EUR", items });

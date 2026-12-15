@@ -260,6 +260,17 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
         pdfUrl: invoice.pdfUrl && new URL(invoice.pdfUrl, base).href, url: url(base, "invoice", id) });
     } catch { return unavailable("Choose an active draft invoice."); }
   });
+  server.registerTool("list_trashed_invoices", {
+    description: "Find drafts and cancelled invoices in Trash. Use the invoice ID to restore a record after owner approval.",
+    inputSchema: { offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(50).default(20) },
+    annotations: READ_ONLY, _meta: readMeta,
+  }, async ({ offset, limit }) => {
+    const records = await InvoiceService.getInvoices({ archivedOnly: true, offset, limit: limit + 1 });
+    const invoices = records.slice(0, limit).map(({ id, invoiceNumber, status, client, currency, total }) => ({
+      id, invoiceNumber, status, clientName: client.companyName, currency, total, url: url(base, "invoice", id),
+    }));
+    return result({ invoices, nextOffset: records.length > limit ? offset + limit : null });
+  });
   server.registerTool("get_payment_request", {
     description: "Read a contractual payment request by its invoice ID, including receipt status and the PDF link.",
     inputSchema: { invoiceId: recordId }, annotations: READ_ONLY, _meta: readMeta,
@@ -414,6 +425,17 @@ export function registerBusinessTools(server: McpServer, base: URL, oauthScopes?
         return invoiceResult(await InvoiceService.updateDraft(id, changes, transaction));
       });
       return { ...invoice, url: url(base, "invoice", invoice.id) };
+    }, { destructive: true });
+
+  writeTool("set_invoice_trash", "Move an unissued draft or cancelled invoice to Trash, or restore it, after explicit owner approval. Preserves the invoice number, PDF, and history.",
+    z.object({ requestId, invoiceId: recordId, action: z.enum(["trash", "restore"]), confirmed: confirmation }),
+    async ({ requestId, invoiceId, action }, auth) => {
+      const id = key(invoiceId, "invoice");
+      const actor = { id: ownerId(auth), source: "mcp" as const };
+      return runMutation("set_invoice_trash", requestId, { id, action, actorId: actor.id }, async (transaction) => {
+        const invoice = await InvoiceService.setInvoiceTrash(id, action === "trash", actor, transaction);
+        return { id, invoiceNumber: invoice.invoiceNumber, status: invoice.status, inTrash: invoice.isArchived, url: url(base, "invoice", id) };
+      });
     }, { destructive: true });
 
   const confirmedInvoice = z.object({ requestId, invoiceId: recordId, confirmed: confirmation });

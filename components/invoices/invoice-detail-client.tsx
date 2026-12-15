@@ -23,6 +23,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { PaymentFormDialog } from "@/components/payments/payment-form-dialog";
+import { InvoiceTrashAction } from "./invoice-trash-action";
 import {
   updateInvoiceStatusAction,
   attachInvoicePdfAction,
@@ -236,7 +237,7 @@ export function InvoiceDetailClient({
       {/* Top Header & Actions */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-center gap-3">
-          <Link href="/invoices">
+          <Link href={invoice.isArchived ? "/invoices?view=trash" : "/invoices"}>
             <Button variant="outline" size="icon" className="h-9 w-9">
               <ArrowLeft className="h-4 w-4" />
             </Button>
@@ -245,9 +246,10 @@ export function InvoiceDetailClient({
             <div className="flex items-center gap-2">
               <span className="text-xs font-mono text-slate-400 font-semibold">{invoice.invoiceNumber}</span>
               {getStatusBadge(invoice.computedStatus || invoice.status)}
+              {invoice.isArchived && <Badge variant="outline">In Trash</Badge>}
             </div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white mt-0.5">
-              {invoice.kind === "CreditNote" ? "Credit note" : editable ? "Draft" : "Invoice"} #{invoice.invoiceNumber}
+              {invoice.kind === "CreditNote" ? "Credit note" : invoice.status === "Draft" ? "Draft" : "Invoice"} #{invoice.invoiceNumber}
             </h1>
           </div>
         </div>
@@ -262,7 +264,7 @@ export function InvoiceDetailClient({
             </Button>
           )}
 
-          {(invoiceData.status === "Paid" || invoiceData.paymentDate) && invoice.kind === "Invoice" && invoice.status !== "Superseded" && invoice.payments?.length > 0 && (
+          {!invoice.isArchived && (invoiceData.status === "Paid" || invoiceData.paymentDate) && invoice.kind === "Invoice" && invoice.status !== "Superseded" && invoice.payments?.length > 0 && (
             <Button
               variant="outline"
               size="sm"
@@ -327,6 +329,7 @@ export function InvoiceDetailClient({
               if (window.confirm("Confirm that this invoice was delivered to the client?")) void handleStatusChange("Sent");
             }}>Record delivery</Button>
           )}
+          {(editable || invoice.isArchived || invoice.status === "Cancelled") && <InvoiceTrashAction invoice={invoice} />}
         </div>
       </div>
 
@@ -679,7 +682,7 @@ export function InvoiceDetailClient({
                         +{formatCurrency(p.amount, invoice.currency)}
                       </td>
                       <td className="py-3 text-right">
-                        <div className="flex items-center justify-end gap-1">
+                        {!invoice.isArchived && <div className="flex items-center justify-end gap-1">
                           <Button
                             variant="ghost"
                             size="icon"
@@ -701,7 +704,7 @@ export function InvoiceDetailClient({
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </Button>
-                        </div>
+                        </div>}
                       </td>
                     </tr>
                   ))}
